@@ -26,10 +26,19 @@
     if (ready) return ready;
     if (session) return (ready = Promise.resolve());
     ready = new Promise(done => {
+      const cfg = window.FORM_APP_CONFIG || {};
+      // REDEFINE Login: phone + email + PIN, the same on every REDEFINE app. The owner can still use the owner code.
+      if (window.RLTeam && cfg.loginApi) window.RLTeam.signIn({api: API, loginApi: cfg.loginApi, appName: 'Form Filler'}).then(r => { if (r.session) { session = r.session; store(session); done(); } else oldGate(done); });
+      else oldGate(done);
+    });
+    return ready;
+  }
+  /* the old sign-in: name + owner code (the old team code also still works until the owner switches it off) */
+  function oldGate(done) {
       const box = document.createElement('div');
       box.id = 'gate';
       box.style.cssText = 'position:fixed;inset:0;z-index:40;background:var(--paper);display:grid;place-items:center;padding:24px;overflow:auto';
-      box.innerHTML = '<form style="width:min(100%,360px);display:flex;flex-direction:column;gap:12px"><div class="logobar" style="align-self:flex-start"></div><h2>Sign in</h2><p class="note" style="margin:0">Enter your name and the REDEFINE team code.</p><div class="f"><label for="gName">Your name</label><input id="gName" autocomplete="name" required></div><div class="f"><label for="gCode">Team code</label><input id="gCode" type="password" autocomplete="current-password" required></div><p class="note" id="gMsg" role="alert" style="margin:0;color:var(--err)"></p><button class="btn primary">Sign in</button></form>';
+      box.innerHTML = '<form style="width:min(100%,360px);display:flex;flex-direction:column;gap:12px"><div class="logobar" style="align-self:flex-start"></div><h2>Sign in</h2><p class="note" style="margin:0">Owner: enter your name and the owner code.</p><div class="f"><label for="gName">Your name</label><input id="gName" autocomplete="name" required></div><div class="f"><label for="gCode">Team code</label><input id="gCode" type="password" autocomplete="current-password" required></div><p class="note" id="gMsg" role="alert" style="margin:0;color:var(--err)"></p><button class="btn primary">Sign in</button></form>';
       const logo = document.querySelector('.logobar'); if (logo) box.querySelector('.logobar').innerHTML = logo.innerHTML;
       document.body.appendChild(box);
       box.querySelector('form').onsubmit = async ev => {
@@ -45,8 +54,6 @@
           btn.disabled = false; btn.textContent = 'Sign in';
         }
       };
-    });
-    return ready;
   }
 
   /* AI, through the team server */
@@ -137,7 +144,7 @@
   document.addEventListener('DOMContentLoaded', () => {
     const row = document.querySelector('#aSave'); if (!row) return;
     const b = document.createElement('button'); b.className = 'btn ghost'; b.textContent = 'Sign out'; b.style.marginRight = 'auto';
-    b.onclick = () => { store(null); try { localStorage.removeItem('rff.draft'); } catch (e) {} location.reload(); };
+    b.onclick = () => { if (window.RLTeam) window.RLTeam.signOut(API, session, (window.FORM_APP_CONFIG || {}).loginApi); store(null); try { localStorage.removeItem('rff.draft'); } catch (e) {} location.reload(); };
     row.parentElement.prepend(b);
   });
 })();

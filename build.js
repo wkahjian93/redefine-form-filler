@@ -5,6 +5,8 @@ const here = (...p) => path.join(__dirname, ...p);
 const config = JSON.parse(fs.readFileSync(here('config.json'), 'utf8'));
 let page = fs.readFileSync(here('app', 'app.html'), 'utf8');
 const shim = fs.readFileSync(here('app', 'shim.js'), 'utf8');
+// REDEFINE Login sign-in screen (master copy: REDEFINE Login/clients/rl-team.js)
+const rlteam = fs.readFileSync(here('app', 'rl-team.js'), 'utf8');
 
 const swap = (a, b) => { if (!page.includes(a)) throw new Error('Missing text: ' + a); page = page.split(a).join(b); };
 swap('Client data goes to Claude on your own account.', 'Client details go through the REDEFINE team server to OpenAI. REDEFINE does not save them.');
@@ -31,7 +33,8 @@ const head = `<!doctype html>
 <link rel="icon" type="image/png" href="icons/icon-192.png">
 <link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
 <style>:root{color-scheme:light;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}body{margin:0;font:14px system-ui,sans-serif}img{max-width:100%}[hidden]{display:none!important}</style>
-<script>window.FORM_APP_CONFIG=${JSON.stringify({api: config.api || ''})};</script>
+<script>window.FORM_APP_CONFIG=${JSON.stringify({api: config.api || '', loginApi: config.loginApi || ''})};</script>
+<script>${rlteam}</script>
 <script>${shim}</script>
 </head><body>
 `;
