@@ -4,7 +4,9 @@
      {session: {name, code, owner: false, rl: true}}  signed in (code = this phone's own team-server session)
      {old: true}                                      "Owner: sign in with owner code" was chosen
      {cancel: true}                                   closed with "Not now" (only when cancelable)
-   RLTeam.signOut(api, session, loginApi) ends the session on the server and forgets the REDEFINE login on this phone. */
+   RLTeam.signOut(api, session, loginApi) ends the session on the server and forgets the REDEFINE login on this phone.
+   Options for other apps: exchange(token) -> Promise of {code, name} or {error} replaces the team-server step;
+   noOld: true hides the "Owner: sign in with owner code" link (an app with no old way in). */
 (function () {
   if (window.RLTeam) return;
   var CSS = '.rlt{position:fixed;inset:0;z-index:2147483000;background:#F4F5F9;overflow:auto;-webkit-overflow-scrolling:touch;font:16px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,"Microsoft YaHei","PingFang SC",sans-serif;color:#1B2A4A;padding:calc(env(safe-area-inset-top,0px) + 28px) 18px 40px;box-sizing:border-box}' +
@@ -57,8 +59,8 @@
       function head(sub) { return '<div class="rlt-card"><div class="rlt-brand">REDEFINE</div><h2>' + esc(o.appName || 'Sign in') + '</h2>' + sub; }
       function team(token, btn, label) {
         busy(btn, true, 'Signing in… 登入中');
-        return postTeam(o.api, {op: 'rlsignin', rltoken: token}).then(function (r) {
-          if (r && r.code) return finish({session: {name: r.name, code: r.code, owner: false, rl: true}});
+        return (o.exchange ? o.exchange(token) : postTeam(o.api, {op: 'rlsignin', rltoken: token})).then(function (r) {
+          if (r && r.code) return finish({session: {name: r.name, code: r.code, owner: !!r.owner, rl: true}});   // owner: the server knows the owner's login
           if (r.error === 'login_failed') { lsSet('rl.token', ''); lsSet('rl.agent', ''); }
           busy(btn, false, label); showLogin(text(r.error));
         });
@@ -76,9 +78,9 @@
           '<label for="rltSecret">PIN, or the 6-digit code from your leader<br><span style="font-weight:400">PIN，或领导给你的 6 位数验证码</span></label><input id="rltSecret" type="password" inputmode="numeric" maxlength="6" autocomplete="current-password">' +
           '<div class="rlt-err" role="alert">' + (msg || '') + '</div><button class="' + (have ? 'rlt-alt' : 'rlt-go') + '" id="rltGo" type="submit">Sign in 登入</button></form>' +
           '<p class="rlt-small"><b>Forgot your PIN?</b> Ask your leader for a new code. 忘记 PIN？请向领导要新的验证码。</p>' +
-          '<div class="rlt-links"><a href="#" id="rltOld">Owner: sign in with owner code</a>' + (o.cancelable ? '<a href="#" id="rltNo">Not now</a>' : '') + '</div></div>';
+          '<div class="rlt-links">' + (o.noOld ? '<span></span>' : '<a href="#" id="rltOld">Owner: sign in with owner code</a>') + (o.cancelable ? '<a href="#" id="rltNo">Not now</a>' : '') + '</div></div>';
         if (have) $('rltCont').onclick = function () { team(have, $('rltCont'), 'Continue as ' + (nm || 'me') + ' 继续'); };
-        $('rltOld').onclick = function (e) { e.preventDefault(); finish({old: true}); };
+        if (!o.noOld) $('rltOld').onclick = function (e) { e.preventDefault(); finish({old: true}); };
         if (o.cancelable) $('rltNo').onclick = function (e) { e.preventDefault(); finish({cancel: true}); };
         $('rltForm').onsubmit = function (e) {
           e.preventDefault();
