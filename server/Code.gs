@@ -11,6 +11,7 @@
      TRANSCRIBE_MODEL   optional, voice notes for REDEFINE On Field (default gpt-4o-transcribe, then whisper-1)
      LOGIN_API          REDEFINE Login address: agents sign in with phone + email + PIN
      LOGIN_KEY          REDEFINE Login read-only key: terminated agents are refused within about 10 minutes
+     OWNER_EMAIL        optional, the owner's REDEFINE Login email: signing in with it gives owner powers (no owner code needed)
    TEAM_CODE keeps working for phones signed in the old way until the owner changes or removes it.
 */
 var COLLECTIONS = ['teamforms', 'teamformfiles'];
@@ -40,7 +41,7 @@ function roleOf(code, q) {
   if (code.indexOf(RS_PREFIX) === 0) {
     var s = rlSession(code); if (!s) fail('unauthorized');
     q.name = s.n;   // the name comes from REDEFINE Login, not from the phone
-    return 'agent';
+    return isOwnerEmail(s.e) ? 'owner' : 'agent';
   }
   var cache = CacheService.getScriptCache(), fails = +(cache.get('fails') || 0);
   if (fails >= 20) fail('locked');
@@ -99,13 +100,16 @@ function rlSession(code) {
   }
   return s;
 }
+// The owner signs in with REDEFINE Login like everyone; OWNER_EMAIL (their login email) gives the same powers as OWNER_CODE.
+function isOwnerEmail(e) { var o = prop('OWNER_EMAIL').trim().toLowerCase(); return !!o && !!e && String(e).toLowerCase() === o; }
 function rlSignIn(q) {
   var ag = rlCheck(String(q.rltoken || '').slice(0, 200));
   if (!ag || !ag.id) fail('login_failed');
   var token = RS_PREFIX + (Utilities.getUuid() + Utilities.getUuid()).replace(/[^A-Za-z0-9]/g, '').slice(0, 40);
   var name = titleName(ag.name);
-  setProp(rsKey(token), JSON.stringify({a: String(ag.id), n: name, t: Utilities.formatDate(new Date(), 'Asia/Kuala_Lumpur', 'yyyy-MM-dd')}));
-  return {ok: true, code: token, name: name, owner: false};
+  var email = String(ag.email || '').trim().toLowerCase();
+  setProp(rsKey(token), JSON.stringify({a: String(ag.id), n: name, e: email, t: Utilities.formatDate(new Date(), 'Asia/Kuala_Lumpur', 'yyyy-MM-dd')}));
+  return {ok: true, code: token, name: name, owner: isOwnerEmail(email)};
 }
 
 function handle(q) {
