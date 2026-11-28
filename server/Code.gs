@@ -9,6 +9,9 @@
      DAILY_LIMIT        optional, AI calls per day for the team (default 300)
      MODEL              optional (default gpt-6.1-terra)
      TRANSCRIBE_MODEL   optional, voice notes for REDEFINE On Field (default gpt-4o-transcribe, then whisper-1)
+     LOGIN_API          REDEFINE Login address: agents sign in with phone + email + PIN
+     LOGIN_KEY          REDEFINE Login read-only key: terminated agents are refused within about 10 minutes
+   TEAM_CODE keeps working for phones signed in the old way until the owner changes or removes it.
 */
 var COLLECTIONS = ['teamforms', 'teamformfiles'];
 var FOLDER_NAME = 'REDEFINE Form Filler Data';
@@ -30,7 +33,15 @@ function doPost(e) {
   }
 }
 
-function roleOf(code) {
+function roleOf(code, q) {
+  // A REDEFINE Login session: 'rs1.' + 40 random letters, so it can never be a team or owner code.
+  // A refused session does not count as a wrong try: a terminated agent's phone retrying in the
+  // background must never lock the whole team out.
+  if (code.indexOf(RS_PREFIX) === 0) {
+    var s = rlSession(code); if (!s) fail('unauthorized');
+    q.name = s.n;   // the name comes from REDEFINE Login, not from the phone
+    return 'agent';
+  }
   var cache = CacheService.getScriptCache(), fails = +(cache.get('fails') || 0);
   if (fails >= 20) fail('locked');
   var owner = prop('OWNER_CODE'), team = prop('TEAM_CODE');
@@ -41,10 +52,69 @@ function roleOf(code) {
   fail('unauthorized');
 }
 
+/* ---------- REDEFINE Login (same phone + email + PIN on every REDEFINE app) ----------
+   The phone signs in with the login service and sends its login token once (op 'rlsignin'). This server
+   asks the login service who it is and gives the phone its own session for this team server, kept only as
+   a hash in Script properties (name + login id, nothing else). Every call with a session is checked against
+   the login service's agent list (read-only key, cached 10 minutes): terminated or deleted = refused,
+   restored = works again. If the list cannot be read, nothing is refused. */
+var RS_PREFIX = 'rs1.';
+function hex(bytes) { return bytes.map(function (b) { return ('0' + ((b + 256) % 256).toString(16)).slice(-2); }).join(''); }
+function sha256hex(t) { return hex(Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, t, Utilities.Charset.UTF_8)); }
+function rsKey(code) { return 'rs_' + sha256hex(code).slice(0, 40); }
+function titleName(v) {
+  v = String(v || '').replace(/\s+/g, ' ').trim().slice(0, 60);
+  if (v !== v.toUpperCase()) return v;   // already typed with care: keep it
+  return v.toLowerCase().replace(/(^|[\s\-'(\/])([a-z])/g, function (m, a, b) { return a + b.toUpperCase(); });
+}
+function rlCheck(token) {   // {id, name, phone} for an active agent, else null
+  var base = prop('LOGIN_API'); if (!base || !token) return null;
+  try {
+    var r = UrlFetchApp.fetch(base + '/api/check', {method: 'post', contentType: 'application/json', payload: JSON.stringify({token: token}), muteHttpExceptions: true});
+    if (r.getResponseCode() !== 200) return null;
+    var j = JSON.parse(r.getContentText() || '{}'); return j && j.ok && j.agent ? j.agent : null;
+  } catch (e) { return null; }
+}
+function rlList() {   // [{id, s}] (s = status), cached 10 minutes; null when not set up or unreachable
+  var c = CacheService.getScriptCache(), hit = c.get('rl_list');
+  if (hit) { try { return JSON.parse(hit); } catch (e) {} }
+  var base = prop('LOGIN_API'), key = prop('LOGIN_KEY'); if (!base || !key) return null;
+  try {
+    var r = UrlFetchApp.fetch(base + '/svc/agents', {headers: {'x-service-key': key}, muteHttpExceptions: true});
+    if (r.getResponseCode() !== 200) { console.warn('REDEFINE Login list: HTTP ' + r.getResponseCode()); return null; }
+    var j = JSON.parse(r.getContentText() || '{}'); if (!j.ok || !j.agents) return null;
+    var slim = j.agents.map(function (a) { return {id: String(a.id), s: a.status}; });
+    c.put('rl_list', JSON.stringify(slim), 600);
+    return slim;
+  } catch (e) { console.warn('REDEFINE Login list failed'); return null; }
+}
+function rlSession(code) {
+  if (!/^rs1\.[A-Za-z0-9]{40}$/.test(code)) return null;
+  var raw = prop(rsKey(code)); if (!raw) return null;
+  var s; try { s = JSON.parse(raw); } catch (e) { return null; }
+  var list = rlList();
+  if (list && list.length) {
+    var a = list.filter(function (x) { return x.id === s.a; })[0];
+    if (!a || a.s !== 'active') return null;   // terminated or deleted at REDEFINE Login (kept, so a restore works again)
+  }
+  return s;
+}
+function rlSignIn(q) {
+  var ag = rlCheck(String(q.rltoken || '').slice(0, 200));
+  if (!ag || !ag.id) fail('login_failed');
+  var token = RS_PREFIX + (Utilities.getUuid() + Utilities.getUuid()).replace(/[^A-Za-z0-9]/g, '').slice(0, 40);
+  var name = titleName(ag.name);
+  setProp(rsKey(token), JSON.stringify({a: String(ag.id), n: name, t: Utilities.formatDate(new Date(), 'Asia/Kuala_Lumpur', 'yyyy-MM-dd')}));
+  return {ok: true, code: token, name: name, owner: false};
+}
+
 function handle(q) {
-  var role = roleOf(String(q.code || ''));
+  if (q.op === 'rlsignin') return rlSignIn(q);
+  var code = String(q.code || '');
+  var role = roleOf(code, q);
   switch (q.op) {
-    case 'login': return {ok: true, owner: role === 'owner'};
+    case 'login': return {ok: true, owner: role === 'owner', name: code.indexOf(RS_PREFIX) === 0 ? q.name : undefined};
+    case 'signout': if (code.indexOf(RS_PREFIX) === 0) PropertiesService.getScriptProperties().deleteProperty(rsKey(code)); return {ok: true};
     case 'ai': return askAI(q);
     case 'ver': return {ver: prop('ver') || '0'};
     case 'list': return {docs: listDocs(checkColl(q.coll))};
