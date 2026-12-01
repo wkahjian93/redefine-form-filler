@@ -2788,7 +2788,7 @@ renderFormList(); renderFormLayout(); renderCustomers(); loadSavedForms(); ai();
   const bytesOf = async f => new Uint8Array(await f.arrayBuffer());
   const kb = n => n < 1024 * 1024 ? Math.max(1, Math.round(n / 1024)) + ' KB' : (n / 1024 / 1024).toFixed(1) + ' MB';
   const pdfjsOpen = (b, pw) => pdfjsLib.getDocument({data: b.slice(), isEvalSupported: false, password: pw}).promise;
-  async function loadLib(PDF) { try { return await PDFLib.PDFDocument.load(PDF); } catch (e) { if (/encrypt/i.test(e.message)) throw new Error('This PDF has a password. Remove the password first, then try again.'); throw new Error('This PDF could not be opened.'); } }
+  async function loadLib(PDF) { try { return await PDFLib.PDFDocument.load(PDF); } catch (e) { if (/encrypt/i.test(e.message)) throw new Error('This PDF has a password. Use Unlock in PDF tools to remove it first, then try again.'); throw new Error('This PDF could not be opened.'); } }
   async function imageJpeg(file, max) {
     const bmp = await createImageBitmap(file), k = Math.min(1, (max || 2200) / Math.max(bmp.width, bmp.height)), c = document.createElement('canvas'); c.width = Math.round(bmp.width * k); c.height = Math.round(bmp.height * k);
     const g = c.getContext('2d'); g.fillStyle = '#fff'; g.fillRect(0, 0, c.width, c.height); g.drawImage(bmp, 0, 0, c.width, c.height);
@@ -2818,6 +2818,7 @@ renderFormList(); renderFormLayout(); renderCustomers(); loadSavedForms(); ai();
       ['pagenum', 'Page numbers', 'Number every page', '#', '#137a4b']]],
     ['Protect', [
       ['protect', 'Protect', 'Lock a PDF with a password', 'PW', '#c62f3b'],
+      ['unlock', 'Unlock', 'Remove the password from a PDF you can open', 'UL', '#c62f3b'],
       ['redact', 'Redact', 'Black out IC numbers and other private details for good', 'RD', '#c62f3b']]],
     ['Convert & AI', [
       ['convert', 'Convert', 'PDF to and from Word, Excel, PowerPoint and JPG', 'CV', '#8a4fd8'],
@@ -2835,7 +2836,7 @@ renderFormList(); renderFormLayout(); renderCustomers(); loadSavedForms(); ai();
     host.innerHTML = `<button class="btn ghost sm" id="tlBack">← All tools</button><h2 style="margin-top:6px">${title}</h2><p class="lede">${desc}</p>${body}<div class="status" id="tlStatus" style="margin-top:10px"></div>`;
     q('#tlBack').onclick = back; window.scrollTo({top: 0}); return q('#tlStatus');
   }
-  function open(k) { ({merge, split, organise, compress, edit: () => editor('edit'), sign: () => editor('sign'), form: () => editor('form'), watermark: () => editor('watermark'), pagenum, protect, redact, convert, ai})[k](); }
+  function open(k) { ({merge, split, organise, compress, edit: () => editor('edit'), sign: () => editor('sign'), form: () => editor('form'), watermark: () => editor('watermark'), pagenum, protect, unlock, redact, convert, ai})[k](); }
 
   /* ---------------- Merge ---------------- */
   function merge() {
@@ -3021,6 +3022,47 @@ renderFormList(); renderFormLayout(); renderCustomers(); loadSavedForms(); ai();
         d.encrypt({userPassword: pw, ownerPassword: owner, permissions: {printing: q('#prPrint').checked ? 'highResolution' : false, copying: q('#prCopy').checked, modifying: false, annotating: false, fillingForms: true, contentAccessibility: true, documentAssembly: false}});
         const out = await d.save(); q('#prPw').value = q('#prPw2').value = '';
         showResult(out, {name: baseName(file.name) + ' protected', back: 'tools', note: 'password protected'});
+      } catch (e) { fail(st, e); done(); }
+    };
+  }
+
+  /* ---------------- Unlock ---------------- */
+  function unlock() {
+    const st = screen('Unlock', 'Remove the password from a PDF so it opens without one. You need to know the current password.', `<div class="row"><button class="btn primary" id="ulPick">Choose a PDF</button><span class="note" id="ulName"></span></div>
+      <div class="tl-opts" id="ulOpts" hidden>
+        <div class="f" id="ulPwF"><label for="ulPw">Current password</label><input id="ulPw" type="password" autocomplete="off"></div>
+        <p class="note" id="ulNote" style="margin:0"></p>
+        <div class="row" style="justify-content:flex-end"><button class="btn ink" id="ulGo">Unlock PDF</button></div></div>`);
+    let file, raw, needPw;
+    q('#ulPick').onclick = () => picker('application/pdf,.pdf', false, async fs => {
+      file = fs[0]; q('#ulName').textContent = file.name; q('#ulOpts').hidden = true; st.className = 'status busy'; st.textContent = 'Checking…';
+      try {
+        raw = await bytesOf(file); const L = await cantoo(); let locked = true;
+        try { await L.PDFDocument.load(raw); locked = false; } catch (e) { if (!/encrypt/i.test(e.message)) throw new Error('This PDF could not be opened.'); }
+        if (!locked) { st.className = 'status'; st.textContent = 'This PDF has no password. Nothing to unlock.'; return; }
+        needPw = true; try { await L.PDFDocument.load(raw, {password: ''}); needPw = false; } catch (e) {}
+        q('#ulPwF').hidden = !needPw; q('#ulPw').value = '';
+        q('#ulNote').textContent = needPw ? 'The password is used on this phone only. It is not sent or saved anywhere.' : 'This PDF opens without a password but is locked against printing, copying or editing. Unlocking removes those limits.';
+        q('#ulOpts').hidden = false; st.className = 'status'; st.textContent = ''; if (needPw) q('#ulPw').focus();
+      } catch (e) { fail(st, e); }
+    });
+    q('#ulPw').onkeydown = e => { if (e.key === 'Enter') q('#ulGo').click(); };
+    q('#ulGo').onclick = async () => {
+      const pw = needPw ? q('#ulPw').value : ''; if (needPw && !pw) return say('Type the current password.');
+      const done = busy(q('#ulGo'), 'Unlocking…'); st.className = 'status'; st.textContent = '';
+      try {
+        const L = await cantoo(); let out, note = 'password removed';
+        try { out = await (await L.PDFDocument.load(raw, {password: pw})).save(); }
+        catch (e) {
+          if (/password/i.test(e.message)) throw new Error('That password is not right. Check it and try again.');
+          /* a kind of lock the editor cannot rewrite: open it with the viewer and rebuild the pages as pictures */
+          let pdf; try { pdf = await pdfjsOpen(raw, pw); } catch (e2) { throw new Error(e2 && e2.name === 'PasswordException' ? 'That password is not right. Check it and try again.' : 'This PDF could not be unlocked.'); }
+          const d = await PDFLib.PDFDocument.create();
+          for (let i = 1; i <= pdf.numPages; i++) { const {c, vp} = await renderPage(pdf, i, 2), jpg = await d.embedJpg(await jpegOf(c, .88)), W = vp.width / 2, H = vp.height / 2; d.addPage([W, H]).drawImage(jpg, {x: 0, y: 0, width: W, height: H}); }
+          out = await d.save(); note = 'password removed · pages saved as pictures';
+        }
+        q('#ulPw').value = '';
+        showResult(out, {name: baseName(file.name) + ' unlocked', back: 'tools', note});
       } catch (e) { fail(st, e); done(); }
     };
   }
