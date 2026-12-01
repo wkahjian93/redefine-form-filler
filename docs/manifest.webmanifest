@@ -1,6 +1,6 @@
 {
   "name": "REDEFINE Form Filler",
-  "short_name": "REDEFINE Forms",
+  "short_name": "Forms",
   "start_url": "./",
   "scope": "./",
   "display": "standalone",

@@ -27,7 +27,7 @@ const head = `<!doctype html>
 <meta name="description" content="REDEFINE team tool that fills blank forms from customer files.">
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-capable" content="yes">
-<meta name="apple-mobile-web-app-title" content="REDEFINE Forms">
+<meta name="apple-mobile-web-app-title" content="Forms">
 <meta name="apple-mobile-web-app-status-bar-style" content="black">
 <link rel="manifest" href="manifest.webmanifest">
 <link rel="icon" type="image/png" href="icons/icon-192.png">
@@ -50,7 +50,7 @@ fs.writeFileSync(path.join(out, 'index.html'), html);
 fs.writeFileSync(path.join(out, '.nojekyll'), '');
 for (const f of fs.readdirSync(here('app', 'icons'))) fs.copyFileSync(here('app', 'icons', f), path.join(out, 'icons', f));
 fs.writeFileSync(path.join(out, 'manifest.webmanifest'), JSON.stringify({
-  name: 'REDEFINE Form Filler', short_name: 'REDEFINE Forms', start_url: './', scope: './', display: 'standalone',
+  name: 'REDEFINE Form Filler', short_name: 'Forms', start_url: './', scope: './', display: 'standalone',
   background_color: '#000000', theme_color: '#000000', description: 'REDEFINE team tool that fills blank forms from customer files.',
   icons: [
     {src: 'icons/icon-192.png', sizes: '192x192', type: 'image/png'},
