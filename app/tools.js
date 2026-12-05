@@ -92,7 +92,7 @@
     window.scrollTo({top: 0});
   }
   go = function (n) { fillStep = n; if (mode !== 'fill') { mode = 'fill'; modes.querySelectorAll('button').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.m === 'fill'))); steps.hidden = false; pScan.classList.remove('on'); pProfile.classList.remove('on'); pTools.classList.remove('on'); } origGo(n); };
-  modes.addEventListener('click', e => { const b = e.target.closest('button[data-m]'); if (b) setMode(b.dataset.m); });
+  modes.addEventListener('click', e => { const b = e.target.closest('button[data-m]'); if (!b) return; const fade = b.dataset.m !== mode && window.__rffMotion; if (fade) fade('fade', () => setMode(b.dataset.m)); else setMode(b.dataset.m); });   // sections fade (iPhone feel)
 
   /* ---------------- My profile ---------------- */
   function renderProfile() {
@@ -184,7 +184,7 @@
       let picked = null;
       const showPicked = d => { picked = d; pad.clear(); const g = m.querySelector('canvas'); const im = new Image(); im.onload = () => { const r = g.getBoundingClientRect(), ctx = g.getContext('2d'), k = Math.min((r.width - 20) / im.width, (r.height - 20) / im.height, 1); ctx.drawImage(im, (r.width - im.width * k) / 2, (r.height - im.height * k) / 2, im.width * k, im.height * k); }; im.src = d; msg.textContent = 'Picture added. Tap Use this signature, or Clear to sign instead.'; };
       const fromBlob = async b => { try { showPicked(await inkFromPhoto(b)); } catch (e) { msg.textContent = 'No signature found in that picture. Use a clear photo on white paper.'; } };
-      const close = v => { document.removeEventListener('paste', onPaste, true); m.remove(); done(v); };
+      const close = v => { document.removeEventListener('paste', onPaste, true); if (window.__rffModalOut) window.__rffModalOut(m); m.remove(); done(v); };
       const onPaste = e => { const f = [...((e.clipboardData && e.clipboardData.items) || [])].find(i => /^image\//.test(i.type)); if (!f) { if (e.target.closest && e.target.closest('.sigpaste')) { e.preventDefault(); msg.textContent = 'There is no picture to paste. Copy the signature picture first.'; } return; } e.preventDefault(); fromBlob(f.getAsFile()); };
       document.addEventListener('paste', onPaste, true);
       m.querySelector('canvas').addEventListener('pointerdown', () => { picked = null; msg.textContent = ''; });
