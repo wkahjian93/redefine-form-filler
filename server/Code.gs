@@ -399,8 +399,10 @@ function ioLibrary() {
   if (!first) fail('no_pack');
   return {chunks: all, catalog: first.catalog || [], syn: first.syn || {}, uw: all.filter(function (c) { return /^Study Pack: Underwriting index/.test(c.s); }),
     prod: all.filter(function (c) { return /^Study Pack: Product index/.test(c.s); }),
-    cs: all.filter(function (c) { return /^Study Pack: CS transaction index/.test(c.s) || /customer-service-manual|Customer Service Manual/.test(c.h); }),
-    nb: all.filter(function (c) { return /^Study Pack: Underwriting index/.test(c.s) || /limit table|Underwriting essentials|Medical & Financial|underwriting-process|new-business\/(?!form-library)/i.test(c.h); })};
+    cs: all.filter(function (c) { return /^Study Pack: CS transaction index/.test(c.s) || /customer-service-manual|Customer Service Manual|Agent FAQ \(customer service\)/.test(c.h); }),
+    nb: all.filter(function (c) { return /^Study Pack: Underwriting index/.test(c.s) || /limit table|Underwriting essentials|Medical & Financial|underwriting-process|new-business\/(?!form-library)|Agent FAQ \(before sales\)/i.test(c.h); }),
+    pc: all.filter(function (c) { return /^Study Pack: Product index/.test(c.s) || /Agent FAQ \(product\)/.test(c.h); }),
+    ep: all.filter(function (c) { return /^Study Pack \(|^ePartner page/.test(c.s) || /Agent FAQ \(personal\)/.test(c.h); })};
 }
 /* plain keyword search: question words (plus Chinese/Malay synonyms) weighted by how rare they are */
 var IO_STOP = ' a an the to of in on for and or is are do does how what where when can i my me we you it this that with from be at by as please check find get need want ask nak saya macam mana boleh ';
@@ -463,7 +465,7 @@ function ioAttachments(q) {
   images.forEach(function (b) { if (typeof b !== 'string' || b.length > 3000000 || !/^[A-Za-z0-9+\/]+=*$/.test(b.slice(0, 200))) fail('invalid_request'); });
   return {images: images, doc: String(q.doc || '').slice(0, 40000)};
 }
-function ioPrompt(question, found, catalog, history, att, uw, prod, stage) {
+function ioPrompt(question, found, catalog, history, att, uw, prod, stage, cat) {
   att = att || {images: [], doc: ''};
   var src = found.map(function (c, i) { return '[' + (i + 1) + '] ' + c.s + ' | ' + c.h + '\n' + c.x; }).join('\n\n---\n\n');
   var chat = (history || []).map(function (t) { return 'Agent: ' + t.q + '\nYou answered: ' + (t.a || '(a step-by-step guide)'); }).join('\n\n');
@@ -482,6 +484,8 @@ function ioPrompt(question, found, catalog, history, att, uw, prod, stage) {
     stage === 'cs' ? '13. STAGE - POLICY ALREADY IN FORCE: this question is about a policy that is already in force (servicing / after-sales). Answer from the Customer Service Manual sources (the "CS transaction index" and the customer-service-manual guidelines and FAQs). Do not apply new-business or Field Underwriting Guide rules unless the CS source itself says underwriting is needed. Set "stage":"in_force".' :
     stage === 'nb' ? '13. STAGE - BEFORE THE POLICY IS IN FORCE: this question is about a client who has not bought yet, or a case still in new business (proposal, pending, underwriting). Answer from the Field Underwriting Guide sources (the "Underwriting index" and the underwriting essentials / medical & financial limit tables: limits, medical and financial requirements, BMI, occupation, residency, medical conditions) and new-business documents. Do not use Customer Service Manual (in-force servicing) rules. Set "stage":"before_in_force".' :
     stage === 'unclear' ? '13. STAGE: it is not clear whether this is about a policy already in force (Customer Service Manual) or a case before it is in force (Field Underwriting Guide). Answer for the more likely one, say in the first sentence which one you assumed, ask the agent to confirm, and set "stage":"unclear".' : '',
+    cat === 'epartner' ? '15. CATEGORY - ePARTNER HOW-TO: the agent chose "What do you need in ePartner". Answer as short steps with the exact ePartner tap path, and put the matching GUIDE id in "guide" whenever one fits, so the app shows the screenshots.' :
+    cat === 'product' ? '15. CATEGORY - PRODUCT DETAILS: the agent chose "Product details". Answer from the Product index and the Agency Manual / FAQ sources (rule 12 applies) even if the product is only described, not named. If it is unclear which product or rider they mean, ask (rule 14).' : '',
     '14. ASK FIRST IF UNSURE: if the question is too vague to answer accurately and the answer would really differ depending on a missing detail (e.g. traditional vs investment-linked policy, which product or rider, which claim type, the client\'s age, policy in force or not), do NOT guess: set "kind":"clarify", put ONE short question for the agent in "question" (in the agent\'s language), 2-4 short likely replies in "options", and leave "steps" empty. Ask at most once: if the CONVERSATION SO FAR shows you already asked, answer now and state the assumption you made. Do not ask when the sources already give one clear answer.',
     '10. ACCURACY: read ALL the sources before answering, not just the first. Next to every rule, number, limit, form code or document requirement, name the GE document it comes from and its date, e.g. "(Guide - Policy Loan, 3 Mar)". If sources disagree, say so and prefer the one with the newest date. Never state a figure that is not in the sources.',
     'Return ONLY a JSON object: {"kind":"steps"|"info"|"not_covered"|"clarify","question":"only for clarify: the one question to ask the agent","options":["only for clarify: 2-4 short likely replies"],"title":"short title","answer":"1-3 sentence direct answer","steps":[{"t":"step text","path":["Menu","Sub-menu"]}],"notes":["extra tip"],"guide":"guide id or null","sources":[source numbers used],"confidence":"high"|"medium"|"low","stage":"in_force"|"before_in_force"|"unclear"|"n/a"}',
@@ -533,10 +537,16 @@ function ioAsk(q) {
   var history = ioHistory(q.history), att = ioAttachments(q), lib = ioLibrary();
   // search with the new question first, then the earlier questions (and the start of an attached PDF), so short follow-ups still find the right documents
   var searchText = [question].concat(history.slice().reverse().map(function (t) { return t.q; })).concat(att.doc ? [att.doc.slice(0, 600)] : []).join(' ');
-  var stage = ioStage(question.toLowerCase(), String(q.stage || ''), history.length ? history[history.length - 1].q.toLowerCase() : '');
+  var cat = /^(epartner|uw|cs|product)$/.test(String(q.cat || '')) ? String(q.cat) : ''; // the category the agent asked from
+  var stage = ioStage(question.toLowerCase(), String(q.stage || (cat === 'cs' ? 'cs' : cat === 'uw' ? 'nb' : '')), history.length ? history[history.length - 1].q.toLowerCase() : '');
   if (stage === 'unclear') return {stage: 'unclear', sources: [], clarify: {question: 'Is this policy already in force?', why: 'The rules differ: a policy in force follows the Customer Service Manual, a case before in force follows the Field Underwriting Guide.',
     options: [{label: 'Already in force', stage: 'cs'}, {label: 'Not in force yet / client still buying', stage: 'nb'}]}}; // no AI call, no daily-limit use
   var found = ioSearch(searchText, lib, IO_SOURCES, question), uw = false;
+  if (cat === 'epartner' && lib.ep && lib.ep.length) { // ePartner how-to: the step-by-step guides and ePartner pages first
+    var epFound = ioSearch(searchText, {chunks: lib.ep, syn: lib.syn}, 5, question), eseen = {}, esize = 0;
+    epFound.forEach(function (c) { eseen[c.h] = 1; });
+    found = epFound.concat(found.filter(function (c) { return !eseen[c.h]; })).filter(function (c) { esize += c.x.length; return esize <= IO_MAX_CHARS; }).slice(0, IO_SOURCES);
+  }
   if (stage === 'cs' && lib.cs && lib.cs.length) { // in force: Customer Service Manual entries first
     var csFound = ioSearch(searchText, {chunks: lib.cs, syn: lib.syn}, 5, question), cseen = {}, csize = 0;
     csFound.forEach(function (c) { cseen[c.h] = 1; });
@@ -549,14 +559,15 @@ function ioAsk(q) {
     uw = uwFound.length > 0 && (IO_UW_ASK.test(question.toLowerCase()) || /^Underwriting: /.test(uwFound[0].h)); // the health rule only for health questions
   }
   var prod = false, named = lib.prod && lib.prod.length ? ioProdNamed(searchText, lib) : [];
+  if (cat === 'product' && !named.length && lib.pc && lib.pc.length) named = ioSearch(searchText, {chunks: lib.pc, syn: lib.syn}, 3, question); // Product details: the closest product entries
   if (named.length) { // a named product leads (its 2 best entries), then up to 4 underwriting entries
     var keep = uw ? found.filter(function (c) { return /^Study Pack: Underwriting index/.test(c.s); }) : [], pseen = {}, psize = 0;
     var front = named.slice(0, 2).concat(keep.slice(0, 4)); front.forEach(function (c) { pseen[c.h] = 1; });
     found = front.concat(found.filter(function (c) { return !pseen[c.h]; })).filter(function (c) { psize += c.x.length; return psize <= IO_MAX_CHARS; }).slice(0, IO_SOURCES);
     prod = true;
   }
-  var r = askAI({prompt: ioPrompt(question, found, lib.catalog, history, att, uw, prod, stage), images: att.images}, IO_MAX_IMAGES);
-  return {text: r.text, truncated: r.truncated, stage: stage, sources: found.map(function (c) { return {s: c.s, h: c.h}; })};
+  var r = askAI({prompt: ioPrompt(question, found, lib.catalog, history, att, uw, prod, stage, cat), images: att.images}, IO_MAX_IMAGES);
+  return {text: r.text, truncated: r.truncated, stage: stage, cat: cat, sources: found.map(function (c) { return {s: c.s, h: c.h}; })};
 }
 
 /* Run once from the editor to approve Drive and external-request access. */
