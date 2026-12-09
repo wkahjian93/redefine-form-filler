@@ -63,6 +63,12 @@
   .sigprev{max-height:80px;background:#fff;border:1px solid var(--rule);border-radius:8px;padding:6px}
   .snip{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:6px;align-items:start;border-top:1px solid var(--rule-2);padding-top:8px;margin-top:8px}
   .mebar{display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin:0 0 10px}
+  .recent .rc-warn{margin:6px 0 10px}
+  .rclist{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:8px}
+  .rclist li{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;border:1px solid var(--rule);border-radius:9px;padding:8px 10px;background:var(--paper)}
+  .rc-nm{display:flex;flex-direction:column;min-width:0;flex:1 1 200px}.rc-nm b{overflow-wrap:anywhere}.rc-nm span{font-size:12.5px;color:var(--ink-2)}
+  .rc-act{display:flex;flex-wrap:wrap;gap:6px}.rc-chk[aria-pressed="true"]{border-color:#1f7a4a;color:#1f7a4a}
+  .res-check{margin:0;padding:8px 10px;border-radius:8px;background:#fff6d6;color:#5a4300;font-size:13px}
   .mebar .chip{border:1px solid var(--rule);background:var(--sheet);border-radius:999px;padding:5px 11px;font-size:13px;cursor:pointer;color:var(--ink)}
   .result{display:flex;flex-direction:column;gap:10px}
   .result .big{width:100%;padding:13px;font-size:15px}
@@ -271,7 +277,9 @@
       try {
         st.textContent = 'Reading ' + f.name + '…';
         if (/pdf$/i.test(f.type) || /\.pdf$/i.test(f.name)) {
-          const pdf = await pdfjsLib.getDocument({data: new Uint8Array(await f.arrayBuffer()), isEvalSupported: false}).promise;
+          const raw = new Uint8Array(await f.arrayBuffer());
+          if (files.length === 1 && await hasEdit(raw)) { st.className = 'status'; st.textContent = ''; return openMarkup({pdf: raw, name: f.name.replace(/\.pdf$/i, ''), back: 'scan'}); }
+          const pdf = await pdfjsLib.getDocument({data: raw.slice(), isEvalSupported: false}).promise;
           for (let i = 1; i <= Math.min(pdf.numPages, 30); i++) {
             const pg = await pdf.getPage(i), vp1 = pg.getViewport({scale: 1}), vp = pg.getViewport({scale: Math.min(2.5, 1700 / vp1.width)});
             const c = document.createElement('canvas'); c.width = vp.width; c.height = vp.height; const g = c.getContext('2d'); g.fillStyle = '#fff'; g.fillRect(0, 0, c.width, c.height);
@@ -539,12 +547,40 @@
   }
 
   /* ---------------- mark-up editor ---------------- */
+  /* re-editing: every PDF the editor makes carries its own edits (text, signatures, shapes, fields, watermark),
+     so the same PDF uploaded again opens with those edits movable and changeable, not flattened */
+  const EDIT_KEY = 'RDFEdit', FILL_KEY = 'RDFFill';
+  const contentRefs = (page, ctx) => { const raw = page.node.get(PDFLib.PDFName.of('Contents')); const v = raw && ctx.lookup(raw); if (!v) return []; return v instanceof PDFLib.PDFArray ? v.asArray().map(String) : [String(raw)]; };
+  function putData(pdfDoc, key, data) { pdfDoc.catalog.set(PDFLib.PDFName.of(key), pdfDoc.context.register(pdfDoc.context.flateStream(new TextEncoder().encode(JSON.stringify(data))))); }
+  function getData(pdfDoc, key) {
+    try { const s = pdfDoc.catalog.lookup(PDFLib.PDFName.of(key)); if (!s) return null; const b = s instanceof PDFLib.PDFRawStream ? PDFLib.decodePDFRawStream(s).decode() : s.getContents(); return JSON.parse(new TextDecoder().decode(b)); }
+    catch (e) { return null; }
+  }
+  async function unpackEdit(bytes) {
+    let d; try { d = await PDFLib.PDFDocument.load(bytes); } catch (e) { return null; }
+    const rec = getData(d, EDIT_KEY); if (!rec || !Array.isArray(rec.pages) || rec.pages.length !== d.getPageCount()) return null;
+    const pages = d.getPages();
+    if (pages.some((p, i) => contentRefs(p, d.context).length !== rec.pages[i].len)) return null; // changed by another app: open as it is
+    pages.forEach((p, i) => {
+      const ours = rec.pages[i].ours || []; if (!ours.length) return;
+      const arr = d.context.lookup(p.node.get(PDFLib.PDFName.of('Contents')));
+      if (arr instanceof PDFLib.PDFArray) [...ours].sort((a, b) => b - a).forEach(k => arr.remove(k));
+      else if (ours.includes(0)) p.node.delete(PDFLib.PDFName.of('Contents'));
+    });
+    const form = d.getForm(); (rec.fields || []).forEach(n => { try { form.removeField(form.getField(n)); } catch (e) {} });
+    d.catalog.delete(PDFLib.PDFName.of(EDIT_KEY));
+    return {pdf: await d.save(), objs: rec.objs || [], watermark: rec.watermark};
+  }
+  async function hasEdit(bytes) { try { return !!getData(await PDFLib.PDFDocument.load(bytes), EDIT_KEY); } catch (e) { return false; } }
   async function openMarkup(d) {
+    let restored = null;
+    if (d.pdf && !d.fresh) { try { restored = await unpackEdit(d.pdf); } catch (e) { console.error(e); restored = null; } if (restored) d.pdf = restored.pdf; }
     if (d.pdf) {
       const pdf = await pdfjsLib.getDocument({data: d.pdf.slice(), isEvalSupported: false}).promise; d.pages = [];
       for (let i = 1; i <= pdf.numPages; i++) { const pg = await pdf.getPage(i), vp = pg.getViewport({scale: 1}); d.pages.push({kind: 'pdf', index: i - 1, w: vp.width, h: vp.height, pg}); }
     }
     doc = d; objs = []; selId = null; view = 'markup'; watermark.on = !!d.watermark;
+    if (restored) { objs = restored.objs; if (restored.watermark) Object.assign(watermark, restored.watermark); setTimeout(() => say('Your earlier edits are back. Tap any of them to change, move or delete, then Finish & send again.'), 50); }
     const want = d.back === 'tools' ? 'tools' : 'scan';
     if (mode !== want) { mode = want; modes.querySelectorAll('button').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.m === want))); steps.hidden = true; [1, 2, 3].forEach(i => q('#p' + i).classList.remove('on')); pProfile.classList.remove('on'); pScan.classList.toggle('on', want === 'scan'); pTools.classList.toggle('on', want === 'tools'); }
     renderMarkup(); window.scrollTo({top: 0});
@@ -708,10 +744,12 @@
   async function buildPdf() {
     const {PDFDocument} = PDFLib, out = await PDFDocument.create();
     let src = null; if (doc.pdf) src = await PDFDocument.load(doc.pdf);
+    const rec = {v: 1, pages: [], fields: [], objs: JSON.parse(JSON.stringify(objs)), watermark: Object.assign({}, watermark)};
     for (let i = 0; i < doc.pages.length; i++) {
       const pg = doc.pages[i]; let page, W, H;
       if (pg.kind === 'pdf') { [page] = await out.copyPages(src, [pg.index]); out.addPage(page); ({width: W, height: H} = page.getSize()); }
-      else { W = 595.28; H = W * pg.h / pg.w; page = out.addPage([W, H]); const jpg = await out.embedJpg(await (await new Promise(r => pg.canvas.toBlob(r, 'image/jpeg', .85))).arrayBuffer()); page.drawImage(jpg, {x: 0, y: 0, width: W, height: H}); }
+      else { W = 595.28; H = W * pg.h / pg.w; page = out.addPage([W, H]); const jpg = await out.embedJpg(await (await new Promise(r => pg.canvas.toBlob(r, 'image/jpeg', .85))).arrayBuffer()); page.drawImage(jpg, {x: 0, y: 0, width: W, height: H}); page.contentStream = undefined; page.contentStreamRef = undefined; }
+      const before = contentRefs(page, out.context);
       if (watermark.on) { const c = document.createElement('canvas'); c.width = Math.round(W * 2); c.height = Math.round(H * 2); paintWatermark(c.getContext('2d'), c.width, c.height); const im = await out.embedPng(c.toDataURL('image/png')); page.drawImage(im, {x: 0, y: 0, width: W, height: H}); }
       for (const o of objs.filter(x => x.page === i)) {
         if (o.type === 'text') { const t = textPng(o, W), im = await out.embedPng(t.png); page.drawImage(im, {x: o.x * W, y: H - o.y * H - t.h, width: t.w, height: t.h}); }
@@ -726,14 +764,19 @@
         }
         else { const im = o.src.startsWith('data:image/jpeg') ? await out.embedJpg(o.src) : await out.embedPng(o.src), w = o.w * W, hh = w * o.ar; page.drawImage(im, {x: o.x * W, y: H - o.y * H - hh, width: w, height: hh}); }
       }
+      const after = contentRefs(page, out.context); rec.pages.push({len: after.length, ours: after.map((r, k) => before.includes(r) ? -1 : k).filter(k => k >= 0)});
     }
+    rec.fields = out.getForm().getFields().map(f => f.getName());
+    const fillData = src && getData(src, FILL_KEY); if (fillData) putData(out, FILL_KEY, fillData);
+    putData(out, EDIT_KEY, rec);
     return out.save();
   }
   async function finish() {
     const btn = q('#mkDone'); btn.disabled = true; btn.textContent = 'Making PDF…';
     let bytes; try { bytes = await buildPdf(); } catch (e) { console.error(e); btn.disabled = false; btn.textContent = 'Finish & send'; return say('Could not make the PDF. Try again.'); }
     if (doc.after) { try { bytes = await doc.after(bytes); } catch (e) { console.error(e); btn.disabled = false; btn.textContent = 'Finish & send'; return say(e.message || 'Could not make the PDF.'); } }
-    showResult(bytes, {name: doc.name, back: doc.back, pages: doc.pages.length, editable: true});
+    addRecent('edit', doc.name, bytes);
+    showResult(bytes, {name: doc.name, back: doc.back, pages: doc.pages.length, editable: true, check: true});
   }
   /* finished file: send through the share sheet or download. Used by the editor and by every PDF tool. */
   function showResult(bytes, opt) {
@@ -747,6 +790,7 @@
       <div class="card result" style="max-width:520px;margin-top:14px">
         <div class="f"><label for="resName">File name</label><input id="resName" value="${escH(base)}"></div>
         <p class="note" id="resSize" style="margin:0"></p>
+        ${opt.check ? `<p class="res-check"><b>Check before sending.</b> ${CHECK_NOTE} A copy stays in Recent on this phone for 7 days, so you can open it and fix a mistake.</p>` : ''}
         <button class="btn primary big" id="resShare">Send to WhatsApp, email or Google Drive</button>
         <button class="btn big" id="resDl">Download / save to Files</button>
         <p class="note" id="resHelp" style="margin:0"></p>
@@ -769,7 +813,7 @@
   const pdfBtn = q('#btnPdf');
   if (pdfBtn) {
     const b = h(`<button class="btn" id="btnSign">Sign &amp; mark up</button>`); pdfBtn.before(b);
-    b.onclick = async () => { const c = cur(); if (!c) return say('Select a customer first.'); b.disabled = true; try { const {bytes} = await fillFor(c); await openMarkup({pdf: bytes, name: fileName(c), back: 'fill'}); } finally { b.disabled = false; } };
+    b.onclick = async () => { const c = cur(); if (!c) return say('Select a customer first.'); b.disabled = true; try { const {bytes} = await fillFor(c); await openMarkup({pdf: await tagFill(bytes, c), name: fileName(c), back: 'fill', fresh: true}); } finally { b.disabled = false; } };
   }
   let lastField = null;
   q('#p3').addEventListener('focusin', e => { if (e.target.matches('input[data-k]')) lastField = e.target; });
@@ -781,5 +825,58 @@
     const g = meBar.querySelector('[data-go]'); if (g) g.onclick = () => setMode('profile');
   }
   renderMeBar();
+
+  /* ---------------- Recent: finished forms stay on this device for 7 days, so a mistake found later can be fixed ---------------- */
+  /* Kept in this phone's storage only (IndexedDB "rff-recent"), never uploaded. Removed after 7 days, by Delete, or on Sign out. */
+  const RECENT_DAYS = 7;
+  const CHECK_NOTE = 'Check every page before you send: names, IC numbers, dates, ticks and signatures.';
+  const RDB = {
+    db: null,
+    open() { return this.db || (this.db = new Promise((res, rej) => { const r = indexedDB.open('rff-recent', 1); r.onupgradeneeded = () => r.result.createObjectStore('files', {keyPath: 'id'}); r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); })); },
+    async run(mode, fn) { try { const db = await this.open(); return await new Promise((res, rej) => { const t = db.transaction('files', mode), r = fn(t.objectStore('files')); t.oncomplete = () => res(r && r.result); t.onerror = () => rej(t.error); }); } catch (e) { return null; } },
+    all() { return this.run('readonly', s => s.getAll()); }, put(x) { return this.run('readwrite', s => s.put(x)); }, del(id) { return this.run('readwrite', s => s.delete(id)); }
+  };
+  async function recentList() {
+    const now = Date.now(), keep = [];
+    for (const x of (await RDB.all()) || []) { if (now - x.at > RECENT_DAYS * 864e5) await RDB.del(x.id); else keep.push(x); }
+    return keep.sort((a, b) => b.at - a.at);
+  }
+  async function addRecent(kind, name, bytes) {
+    const nm = String(name || 'Document').replace(/\.pdf$/i, ''), buf = bytes instanceof Uint8Array ? bytes.slice().buffer : bytes;
+    await RDB.put({id: kind + ':' + nm.toLowerCase(), kind, name: nm, at: Date.now(), checked: false, bytes: buf}); refreshRecent();
+  }
+  const whenStr = ms => new Date(ms).toLocaleString('en-GB', {day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit', hour12: true, timeZone: 'Asia/Kuala_Lumpur'});
+  const daysLeft = at => { const d = Math.ceil((at + RECENT_DAYS * 864e5 - Date.now()) / 864e5); return d <= 1 ? 'deleted within a day' : d + ' days left'; };
+  const recentHosts = new Set();
+  function refreshRecent() { recentHosts.forEach(hst => { if (hst.isConnected) recentCard(hst); else recentHosts.delete(hst); }); }
+  async function recentCard(hst) {
+    recentHosts.add(hst);
+    const list = await recentList();
+    if (!list.length) { hst.innerHTML = ''; hst.hidden = true; return; }
+    hst.hidden = false;
+    const todo = list.filter(x => !x.checked).length;
+    hst.innerHTML = `<div class="card recent">
+      <div class="row" style="justify-content:space-between"><h3 style="margin:0">Recent · kept 7 days</h3><span class="note" style="margin:0">On this phone only</span></div>
+      <p class="note rc-warn">${todo ? `<b>${todo} not checked yet.</b> ` : ''}${CHECK_NOTE} Found a mistake? Tap Open &amp; fix, correct it, then send again.</p>
+      <ul class="rclist">${list.map(x => `<li data-id="${escH(x.id)}">
+        <div class="rc-nm"><b>${escH(x.name)}</b><span>${x.kind === 'fill' ? 'Filled form' : 'Edited PDF'} · ${escH(whenStr(x.at))} · ${daysLeft(x.at)}</span></div>
+        <div class="rc-act"><button class="btn sm primary" data-a="open">Open &amp; fix</button><button class="btn sm" data-a="send">Send</button><button class="btn sm rc-chk" data-a="chk" aria-pressed="${!!x.checked}">${x.checked ? '✓ Checked' : 'Mark checked'}</button><button class="btn ghost sm" data-a="del">Delete</button></div></li>`).join('')}</ul></div>`;
+    hst.querySelectorAll('[data-a]').forEach(b => b.onclick = async () => {
+      const x = list.find(y => y.id === b.closest('li').dataset.id); if (!x) return;
+      const bytes = new Uint8Array(x.bytes);
+      if (b.dataset.a === 'open') {
+        b.disabled = true;
+        try {
+          if (x.kind === 'fill' && typeof reopenFilled === 'function') { go(1); if (await reopenFilled(bytes, x.name + '.pdf')) return; }
+          await openMarkup({pdf: bytes, name: x.name, back: window.__rffTools ? 'tools' : 'scan'});
+        } catch (e) { console.error(e); say('This file could not be opened.'); } finally { b.disabled = false; }
+      }
+      if (b.dataset.a === 'send') { const f = new File([bytes], x.name.replace(/[\\/:*?"<>|]+/g, '_') + '.pdf', {type: 'application/pdf'}); if (canShareFile(f)) { try { await navigator.share({files: [f], title: f.name}); } catch (e) { if (e.name !== 'AbortError') downloadFile(f); } } else downloadFile(f); }
+      if (b.dataset.a === 'chk') { x.checked = !x.checked; await RDB.put(x); refreshRecent(); }
+      if (b.dataset.a === 'del') { if (!b.dataset.armed) { b.dataset.armed = 1; b.textContent = 'Tap again'; return; } await RDB.del(x.id); refreshRecent(); }
+    });
+  }
+  { const slot = h('<div id="recentFill" hidden style="margin:0 0 16px"></div>'), tb = q('#p1 .teamband'); if (tb) tb.after(slot); else q('#p1').prepend(slot); recentCard(slot); }
+  window.__rffRecent = {add: addRecent, card: recentCard, note: CHECK_NOTE};
   window.__rff = {getSignature, openMarkup, showResult, downloadFile, canShareFile, say, h, escH, today, uidT, cap, setMode, profile: () => profile, mode: () => mode};
 })();

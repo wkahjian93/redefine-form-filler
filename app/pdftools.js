@@ -90,6 +90,7 @@
       <p class="lede">Pick a tool, then choose your file. Files stay on this phone, except with Convert and AI tools, which use the REDEFINE team server.</p>
       ${TOOLS.map(([g, list]) => `<div class="tl-group">${g}</div><div class="tl-grid">${list.map(([k, t, d, ic, col]) => `<button class="tl-card" data-t="${k}"><span class="tl-ico" style="background:${col}">${ic}</span><b>${t}</b><span>${d}</span></button>`).join('')}</div>`).join('')}`;
     host.querySelectorAll('[data-t]').forEach(b => b.onclick = () => open(b.dataset.t));
+    if (window.__rffRecent) { const r = document.createElement('div'); r.hidden = true; r.style.margin = '14px 0'; host.querySelector('.lede').after(r); window.__rffRecent.card(r); }
     window.scrollTo({top: 0});
   }
   function screen(title, desc, body) {
@@ -253,7 +254,7 @@
       `<div class="row"><button class="btn primary" id="edPick">Choose a PDF or photo</button></div>`);
     q('#edPick').onclick = () => picker('application/pdf,.pdf,image/*', true, async fs => {
       st.className = 'status busy'; st.textContent = 'Opening…';
-      try { const pdf = fs.length === 1 && isPdf(fs[0]) ? await bytesOf(fs[0]) : await filesToPdf(fs); await loadLib(pdf); await openMarkup({pdf, name: baseName(fs[0].name) + (kind === 'sign' ? ' signed' : kind === 'form' ? ' form' : ''), back: 'tools', hint: HINTS[kind], watermark: kind === 'watermark'}); }
+      try { const pdf = fs.length === 1 && isPdf(fs[0]) ? await openable(await bytesOf(fs[0])) : await filesToPdf(fs); await openMarkup({pdf, name: baseName(fs[0].name) + (kind === 'sign' ? ' signed' : kind === 'form' ? ' form' : ''), back: 'tools', hint: HINTS[kind], watermark: kind === 'watermark'}); }
       catch (e) { fail(st, e); }
     });
   }
@@ -286,6 +287,12 @@
 
   /* ---------------- Protect ---------------- */
   let CantooLib = null;
+  async function openable(b) {
+    try { await PDFLib.PDFDocument.load(b); return b; } catch (e) { if (!/encrypt/i.test(e.message)) throw new Error('This PDF could not be opened.'); }
+    const L = await cantoo();
+    try { return await (await L.PDFDocument.load(b, {password: ''})).save(); } catch (e) { throw new Error('This PDF has a password. Use Unlock in PDF tools to remove it first, then try again.'); }
+  }
+  window.__rffOpenable = openable;
   async function cantoo() {
     if (CantooLib) return CantooLib;
     const keep = window.PDFLib; await loadScript('https://cdn.jsdelivr.net/npm/@cantoo/pdf-lib@2.9.2/dist/pdf-lib.min.js'); CantooLib = window.PDFLib; window.PDFLib = keep; return CantooLib;

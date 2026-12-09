@@ -144,7 +144,7 @@
   document.addEventListener('DOMContentLoaded', () => {
     const row = document.querySelector('#aSave'); if (!row) return;
     const b = document.createElement('button'); b.className = 'btn ghost'; b.textContent = 'Sign out'; b.style.marginRight = 'auto';
-    b.onclick = () => { if (window.RLTeam) window.RLTeam.signOut(API, session, (window.FORM_APP_CONFIG || {}).loginApi); store(null); try { localStorage.removeItem('rff.draft'); } catch (e) {} location.reload(); };
+    b.onclick = () => { if (window.RLTeam) window.RLTeam.signOut(API, session, (window.FORM_APP_CONFIG || {}).loginApi); store(null); try { localStorage.removeItem('rff.draft'); indexedDB.deleteDatabase('rff-recent'); } catch (e) {} location.reload(); };
     row.parentElement.prepend(b);
   });
 })();

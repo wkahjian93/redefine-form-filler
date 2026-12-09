@@ -1428,11 +1428,43 @@ async function saveForTeam(){
   toast(res.team ? `Saved to team forms as ${f.name}.` : `Saved on this device only as ${f.name}. Ask the app owner for Editor access to share forms.`);
 }
 
+/* A filled PDF carries the form it came from and the details typed into it (only what is already printed on it),
+   so an agent who spots a mistake after downloading can upload it again in step 1 and fix it. */
+async function tagFill(bytes, c){
+  try {
+    const d = await PDFLib.PDFDocument.load(bytes);
+    const data = {v:1, formId:form.id, formHash:form.hash || '', formName:form.name, values:c.values, sigs:c.sigs || {}};
+    d.catalog.set(PDFLib.PDFName.of('RDFFill'), d.context.register(d.context.flateStream(new TextEncoder().encode(JSON.stringify(data)))));
+    return await d.save();
+  } catch(e){ console.error(e); return bytes; }
+}
+function readFill(d){
+  try { const s = d.catalog.lookup(PDFLib.PDFName.of('RDFFill')); if (!s) return null; const b = s instanceof PDFLib.PDFRawStream ? PDFLib.decodePDFRawStream(s).decode() : s.getContents(); const v = JSON.parse(new TextDecoder().decode(b)); return v && v.values ? v : null; }
+  catch(e){ return null; }
+}
+async function reopenFilled(bytes, name){
+  let d; try { d = await PDFLib.PDFDocument.load(bytes, {ignoreEncryption:true}); } catch(e){ return false; }
+  const data = readFill(d); if (!data) return false;
+  const st = $('#formStatus'); st.className = 'status busy'; st.textContent = 'This PDF was filled in this app. Opening it again…';
+  let f; for (let i = 0; i < 20 && !(f = forms.find(x => x.id === data.formId) || (data.formHash && forms.find(x => x.hash === data.formHash))); i++) await sleep(500);
+  if (!f){ st.className = 'status'; st.textContent = `This PDF was filled with “${data.formName}”, which isn’t in the team list any more. Upload that blank form first, then upload this PDF again.`; return true; }
+  if (f.id !== form.id){ const keep = customers; customers = []; await selectForm(f.id); customers = keep; }
+  customers = customers.filter(c => c.source !== 'example');
+  const c = {id:uid(), values:Object.assign({}, data.values), sigs:Object.assign({}, data.sigs), source:'reopened: ' + name}; customers.push(c); selId = c.id;
+  st.className = 'status'; st.textContent = `Opened again: ${displayName(c)} on ${f.name}. Fix anything in step 3, then download again.`;
+  if (f.kind === 'custom') setP3View('form');
+  renderCustomers(); go(3); toast('Your filled form is open again. Make your changes, then download.');
+  return true;
+}
 async function onFormUpload(file){
   const st = $('#formStatus'); st.className = 'status busy';
   try {
     st.textContent = 'Opening the form…';
     let bytes = /^image\//.test(file.type) ? await imageToPdf(file) : new Uint8Array(await file.arrayBuffer());
+    if (!/^image\//.test(file.type)){
+      if (await reopenFilled(bytes, file.name)) return;
+      if (window.__rffOpenable) bytes = await window.__rffOpenable(bytes); // edited elsewhere and locked against changes
+    }
     const hash = await sha(await file.arrayBuffer());
     const known = hash && forms.find(f => f.hash === hash);
     if (known){ st.className = 'status'; st.textContent = `Your team already has this form: ${known.name}. Using it, so no setup is needed.`; await selectForm(known.id); return; }
@@ -1660,7 +1692,7 @@ async function exportAll(mode){
   toast(`Filling ${customers.length} form(s)…`); const today = new Date().toISOString().slice(0, 10);
   if (mode === 'zip'){
     const zip = new JSZip(), names = {}, rep = [['Customer','Reference','Problems']];
-    for (const c of customers){ const {bytes} = await fillFor(c); let n = fileName(c); if (names[n]) n = n.replace('.pdf', '_' + c.id + '.pdf'); names[n] = 1; zip.file(n, bytes);
+    for (const c of customers){ const bytes = await tagFill((await fillFor(c)).bytes, c); if (window.__rffRecent) window.__rffRecent.add('fill', fileName(c), bytes); let n = fileName(c); if (names[n]) n = n.replace('.pdf', '_' + c.id + '.pdf'); names[n] = 1; zip.file(n, bytes);
       rep.push([displayName(c), displaySub(c), issuesFor(c).filter(i => i.level !== 'info').map(i => i.msg).join(' | ') || 'OK']); }
     zip.file('_check_report.csv', '﻿' + rep.map(r => r.map(v => `"${S(v).replace(/"/g,'""')}"`).join(',')).join('\r\n'));
     if (await saveFile(`${shortForm()}_forms_${today}.zip`, await zip.generateAsync({type:'blob'}))) afterExport();
@@ -1751,7 +1783,7 @@ $('#btnAddSlot').onclick = () => { addMode = true; layoutPages.forEach(p => p.di
 $('#btnRemap').onclick = remap;
 $('#btnNewC').onclick = () => { const c = {id:uid(), values:{}, source:'typed in'}; customers.push(c); selId = c.id; renderCustomers(); };
 $('#btnDelC').onclick = e => { const c = cur(); if (!c) return; const b = e.currentTarget; if (!b.dataset.armed){ b.dataset.armed = 1; b.textContent = 'Click again to delete'; setTimeout(() => { delete b.dataset.armed; b.textContent = 'Delete'; }, 3000); return; } delete b.dataset.armed; b.textContent = 'Delete'; const i = customers.indexOf(c); customers.splice(i, 1); selId = (customers[i] || customers[i-1] || {}).id; renderCustomers(); };
-$('#btnPdf').onclick = async () => { const c = cur(); if (!c) return toast('Select a customer first.'); const {bytes} = await fillFor(c); if (await saveFile(fileName(c), new Blob([bytes], {type:'application/pdf'}))) afterExport(); };
+$('#btnPdf').onclick = async () => { const c = cur(); if (!c) return toast('Select a customer first.'); const bytes = await tagFill((await fillFor(c)).bytes, c); if (window.__rffRecent) window.__rffRecent.add('fill', fileName(c), bytes); if (await saveFile(fileName(c), new Blob([bytes], {type:'application/pdf'}))){ afterExport(); setTimeout(() => toast('Saved. Check every page before you send. A copy stays in Recent (step 1) for 7 days.'), 1200); } };
 $('#btnZip').onclick = () => exportAll('zip');
 $('#btnMerged').onclick = () => exportAll('merged');
 $('#btnXlsx').onclick = exportXlsx;

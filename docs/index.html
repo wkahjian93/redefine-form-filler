@@ -288,7 +288,7 @@
   document.addEventListener('DOMContentLoaded', () => {
     const row = document.querySelector('#aSave'); if (!row) return;
     const b = document.createElement('button'); b.className = 'btn ghost'; b.textContent = 'Sign out'; b.style.marginRight = 'auto';
-    b.onclick = () => { if (window.RLTeam) window.RLTeam.signOut(API, session, (window.FORM_APP_CONFIG || {}).loginApi); store(null); try { localStorage.removeItem('rff.draft'); } catch (e) {} location.reload(); };
+    b.onclick = () => { if (window.RLTeam) window.RLTeam.signOut(API, session, (window.FORM_APP_CONFIG || {}).loginApi); store(null); try { localStorage.removeItem('rff.draft'); indexedDB.deleteDatabase('rff-recent'); } catch (e) {} location.reload(); };
     row.parentElement.prepend(b);
   });
 })();
@@ -1725,11 +1725,43 @@ async function saveForTeam(){
   toast(res.team ? `Saved to team forms as ${f.name}.` : `Saved on this device only as ${f.name}. Ask the app owner for Editor access to share forms.`);
 }
 
+/* A filled PDF carries the form it came from and the details typed into it (only what is already printed on it),
+   so an agent who spots a mistake after downloading can upload it again in step 1 and fix it. */
+async function tagFill(bytes, c){
+  try {
+    const d = await PDFLib.PDFDocument.load(bytes);
+    const data = {v:1, formId:form.id, formHash:form.hash || '', formName:form.name, values:c.values, sigs:c.sigs || {}};
+    d.catalog.set(PDFLib.PDFName.of('RDFFill'), d.context.register(d.context.flateStream(new TextEncoder().encode(JSON.stringify(data)))));
+    return await d.save();
+  } catch(e){ console.error(e); return bytes; }
+}
+function readFill(d){
+  try { const s = d.catalog.lookup(PDFLib.PDFName.of('RDFFill')); if (!s) return null; const b = s instanceof PDFLib.PDFRawStream ? PDFLib.decodePDFRawStream(s).decode() : s.getContents(); const v = JSON.parse(new TextDecoder().decode(b)); return v && v.values ? v : null; }
+  catch(e){ return null; }
+}
+async function reopenFilled(bytes, name){
+  let d; try { d = await PDFLib.PDFDocument.load(bytes, {ignoreEncryption:true}); } catch(e){ return false; }
+  const data = readFill(d); if (!data) return false;
+  const st = $('#formStatus'); st.className = 'status busy'; st.textContent = 'This PDF was filled in this app. Opening it again…';
+  let f; for (let i = 0; i < 20 && !(f = forms.find(x => x.id === data.formId) || (data.formHash && forms.find(x => x.hash === data.formHash))); i++) await sleep(500);
+  if (!f){ st.className = 'status'; st.textContent = `This PDF was filled with “${data.formName}”, which isn’t in the team list any more. Upload that blank form first, then upload this PDF again.`; return true; }
+  if (f.id !== form.id){ const keep = customers; customers = []; await selectForm(f.id); customers = keep; }
+  customers = customers.filter(c => c.source !== 'example');
+  const c = {id:uid(), values:Object.assign({}, data.values), sigs:Object.assign({}, data.sigs), source:'reopened: ' + name}; customers.push(c); selId = c.id;
+  st.className = 'status'; st.textContent = `Opened again: ${displayName(c)} on ${f.name}. Fix anything in step 3, then download again.`;
+  if (f.kind === 'custom') setP3View('form');
+  renderCustomers(); go(3); toast('Your filled form is open again. Make your changes, then download.');
+  return true;
+}
 async function onFormUpload(file){
   const st = $('#formStatus'); st.className = 'status busy';
   try {
     st.textContent = 'Opening the form…';
     let bytes = /^image\//.test(file.type) ? await imageToPdf(file) : new Uint8Array(await file.arrayBuffer());
+    if (!/^image\//.test(file.type)){
+      if (await reopenFilled(bytes, file.name)) return;
+      if (window.__rffOpenable) bytes = await window.__rffOpenable(bytes); // edited elsewhere and locked against changes
+    }
     const hash = await sha(await file.arrayBuffer());
     const known = hash && forms.find(f => f.hash === hash);
     if (known){ st.className = 'status'; st.textContent = `Your team already has this form: ${known.name}. Using it, so no setup is needed.`; await selectForm(known.id); return; }
@@ -1957,7 +1989,7 @@ async function exportAll(mode){
   toast(`Filling ${customers.length} form(s)…`); const today = new Date().toISOString().slice(0, 10);
   if (mode === 'zip'){
     const zip = new JSZip(), names = {}, rep = [['Customer','Reference','Problems']];
-    for (const c of customers){ const {bytes} = await fillFor(c); let n = fileName(c); if (names[n]) n = n.replace('.pdf', '_' + c.id + '.pdf'); names[n] = 1; zip.file(n, bytes);
+    for (const c of customers){ const bytes = await tagFill((await fillFor(c)).bytes, c); if (window.__rffRecent) window.__rffRecent.add('fill', fileName(c), bytes); let n = fileName(c); if (names[n]) n = n.replace('.pdf', '_' + c.id + '.pdf'); names[n] = 1; zip.file(n, bytes);
       rep.push([displayName(c), displaySub(c), issuesFor(c).filter(i => i.level !== 'info').map(i => i.msg).join(' | ') || 'OK']); }
     zip.file('_check_report.csv', '﻿' + rep.map(r => r.map(v => `"${S(v).replace(/"/g,'""')}"`).join(',')).join('\r\n'));
     if (await saveFile(`${shortForm()}_forms_${today}.zip`, await zip.generateAsync({type:'blob'}))) afterExport();
@@ -2048,7 +2080,7 @@ $('#btnAddSlot').onclick = () => { addMode = true; layoutPages.forEach(p => p.di
 $('#btnRemap').onclick = remap;
 $('#btnNewC').onclick = () => { const c = {id:uid(), values:{}, source:'typed in'}; customers.push(c); selId = c.id; renderCustomers(); };
 $('#btnDelC').onclick = e => { const c = cur(); if (!c) return; const b = e.currentTarget; if (!b.dataset.armed){ b.dataset.armed = 1; b.textContent = 'Click again to delete'; setTimeout(() => { delete b.dataset.armed; b.textContent = 'Delete'; }, 3000); return; } delete b.dataset.armed; b.textContent = 'Delete'; const i = customers.indexOf(c); customers.splice(i, 1); selId = (customers[i] || customers[i-1] || {}).id; renderCustomers(); };
-$('#btnPdf').onclick = async () => { const c = cur(); if (!c) return toast('Select a customer first.'); const {bytes} = await fillFor(c); if (await saveFile(fileName(c), new Blob([bytes], {type:'application/pdf'}))) afterExport(); };
+$('#btnPdf').onclick = async () => { const c = cur(); if (!c) return toast('Select a customer first.'); const bytes = await tagFill((await fillFor(c)).bytes, c); if (window.__rffRecent) window.__rffRecent.add('fill', fileName(c), bytes); if (await saveFile(fileName(c), new Blob([bytes], {type:'application/pdf'}))){ afterExport(); setTimeout(() => toast('Saved. Check every page before you send. A copy stays in Recent (step 1) for 7 days.'), 1200); } };
 $('#btnZip').onclick = () => exportAll('zip');
 $('#btnMerged').onclick = () => exportAll('merged');
 $('#btnXlsx').onclick = exportXlsx;
@@ -2129,6 +2161,12 @@ renderFormList(); renderFormLayout(); renderCustomers(); loadSavedForms(); ai();
   .sigprev{max-height:80px;background:#fff;border:1px solid var(--rule);border-radius:8px;padding:6px}
   .snip{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:6px;align-items:start;border-top:1px solid var(--rule-2);padding-top:8px;margin-top:8px}
   .mebar{display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin:0 0 10px}
+  .recent .rc-warn{margin:6px 0 10px}
+  .rclist{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:8px}
+  .rclist li{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;border:1px solid var(--rule);border-radius:9px;padding:8px 10px;background:var(--paper)}
+  .rc-nm{display:flex;flex-direction:column;min-width:0;flex:1 1 200px}.rc-nm b{overflow-wrap:anywhere}.rc-nm span{font-size:12.5px;color:var(--ink-2)}
+  .rc-act{display:flex;flex-wrap:wrap;gap:6px}.rc-chk[aria-pressed="true"]{border-color:#1f7a4a;color:#1f7a4a}
+  .res-check{margin:0;padding:8px 10px;border-radius:8px;background:#fff6d6;color:#5a4300;font-size:13px}
   .mebar .chip{border:1px solid var(--rule);background:var(--sheet);border-radius:999px;padding:5px 11px;font-size:13px;cursor:pointer;color:var(--ink)}
   .result{display:flex;flex-direction:column;gap:10px}
   .result .big{width:100%;padding:13px;font-size:15px}
@@ -2337,7 +2375,9 @@ renderFormList(); renderFormLayout(); renderCustomers(); loadSavedForms(); ai();
       try {
         st.textContent = 'Reading ' + f.name + '…';
         if (/pdf$/i.test(f.type) || /\.pdf$/i.test(f.name)) {
-          const pdf = await pdfjsLib.getDocument({data: new Uint8Array(await f.arrayBuffer()), isEvalSupported: false}).promise;
+          const raw = new Uint8Array(await f.arrayBuffer());
+          if (files.length === 1 && await hasEdit(raw)) { st.className = 'status'; st.textContent = ''; return openMarkup({pdf: raw, name: f.name.replace(/\.pdf$/i, ''), back: 'scan'}); }
+          const pdf = await pdfjsLib.getDocument({data: raw.slice(), isEvalSupported: false}).promise;
           for (let i = 1; i <= Math.min(pdf.numPages, 30); i++) {
             const pg = await pdf.getPage(i), vp1 = pg.getViewport({scale: 1}), vp = pg.getViewport({scale: Math.min(2.5, 1700 / vp1.width)});
             const c = document.createElement('canvas'); c.width = vp.width; c.height = vp.height; const g = c.getContext('2d'); g.fillStyle = '#fff'; g.fillRect(0, 0, c.width, c.height);
@@ -2605,12 +2645,40 @@ renderFormList(); renderFormLayout(); renderCustomers(); loadSavedForms(); ai();
   }
 
   /* ---------------- mark-up editor ---------------- */
+  /* re-editing: every PDF the editor makes carries its own edits (text, signatures, shapes, fields, watermark),
+     so the same PDF uploaded again opens with those edits movable and changeable, not flattened */
+  const EDIT_KEY = 'RDFEdit', FILL_KEY = 'RDFFill';
+  const contentRefs = (page, ctx) => { const raw = page.node.get(PDFLib.PDFName.of('Contents')); const v = raw && ctx.lookup(raw); if (!v) return []; return v instanceof PDFLib.PDFArray ? v.asArray().map(String) : [String(raw)]; };
+  function putData(pdfDoc, key, data) { pdfDoc.catalog.set(PDFLib.PDFName.of(key), pdfDoc.context.register(pdfDoc.context.flateStream(new TextEncoder().encode(JSON.stringify(data))))); }
+  function getData(pdfDoc, key) {
+    try { const s = pdfDoc.catalog.lookup(PDFLib.PDFName.of(key)); if (!s) return null; const b = s instanceof PDFLib.PDFRawStream ? PDFLib.decodePDFRawStream(s).decode() : s.getContents(); return JSON.parse(new TextDecoder().decode(b)); }
+    catch (e) { return null; }
+  }
+  async function unpackEdit(bytes) {
+    let d; try { d = await PDFLib.PDFDocument.load(bytes); } catch (e) { return null; }
+    const rec = getData(d, EDIT_KEY); if (!rec || !Array.isArray(rec.pages) || rec.pages.length !== d.getPageCount()) return null;
+    const pages = d.getPages();
+    if (pages.some((p, i) => contentRefs(p, d.context).length !== rec.pages[i].len)) return null; // changed by another app: open as it is
+    pages.forEach((p, i) => {
+      const ours = rec.pages[i].ours || []; if (!ours.length) return;
+      const arr = d.context.lookup(p.node.get(PDFLib.PDFName.of('Contents')));
+      if (arr instanceof PDFLib.PDFArray) [...ours].sort((a, b) => b - a).forEach(k => arr.remove(k));
+      else if (ours.includes(0)) p.node.delete(PDFLib.PDFName.of('Contents'));
+    });
+    const form = d.getForm(); (rec.fields || []).forEach(n => { try { form.removeField(form.getField(n)); } catch (e) {} });
+    d.catalog.delete(PDFLib.PDFName.of(EDIT_KEY));
+    return {pdf: await d.save(), objs: rec.objs || [], watermark: rec.watermark};
+  }
+  async function hasEdit(bytes) { try { return !!getData(await PDFLib.PDFDocument.load(bytes), EDIT_KEY); } catch (e) { return false; } }
   async function openMarkup(d) {
+    let restored = null;
+    if (d.pdf && !d.fresh) { try { restored = await unpackEdit(d.pdf); } catch (e) { console.error(e); restored = null; } if (restored) d.pdf = restored.pdf; }
     if (d.pdf) {
       const pdf = await pdfjsLib.getDocument({data: d.pdf.slice(), isEvalSupported: false}).promise; d.pages = [];
       for (let i = 1; i <= pdf.numPages; i++) { const pg = await pdf.getPage(i), vp = pg.getViewport({scale: 1}); d.pages.push({kind: 'pdf', index: i - 1, w: vp.width, h: vp.height, pg}); }
     }
     doc = d; objs = []; selId = null; view = 'markup'; watermark.on = !!d.watermark;
+    if (restored) { objs = restored.objs; if (restored.watermark) Object.assign(watermark, restored.watermark); setTimeout(() => say('Your earlier edits are back. Tap any of them to change, move or delete, then Finish & send again.'), 50); }
     const want = d.back === 'tools' ? 'tools' : 'scan';
     if (mode !== want) { mode = want; modes.querySelectorAll('button').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.m === want))); steps.hidden = true; [1, 2, 3].forEach(i => q('#p' + i).classList.remove('on')); pProfile.classList.remove('on'); pScan.classList.toggle('on', want === 'scan'); pTools.classList.toggle('on', want === 'tools'); }
     renderMarkup(); window.scrollTo({top: 0});
@@ -2774,10 +2842,12 @@ renderFormList(); renderFormLayout(); renderCustomers(); loadSavedForms(); ai();
   async function buildPdf() {
     const {PDFDocument} = PDFLib, out = await PDFDocument.create();
     let src = null; if (doc.pdf) src = await PDFDocument.load(doc.pdf);
+    const rec = {v: 1, pages: [], fields: [], objs: JSON.parse(JSON.stringify(objs)), watermark: Object.assign({}, watermark)};
     for (let i = 0; i < doc.pages.length; i++) {
       const pg = doc.pages[i]; let page, W, H;
       if (pg.kind === 'pdf') { [page] = await out.copyPages(src, [pg.index]); out.addPage(page); ({width: W, height: H} = page.getSize()); }
-      else { W = 595.28; H = W * pg.h / pg.w; page = out.addPage([W, H]); const jpg = await out.embedJpg(await (await new Promise(r => pg.canvas.toBlob(r, 'image/jpeg', .85))).arrayBuffer()); page.drawImage(jpg, {x: 0, y: 0, width: W, height: H}); }
+      else { W = 595.28; H = W * pg.h / pg.w; page = out.addPage([W, H]); const jpg = await out.embedJpg(await (await new Promise(r => pg.canvas.toBlob(r, 'image/jpeg', .85))).arrayBuffer()); page.drawImage(jpg, {x: 0, y: 0, width: W, height: H}); page.contentStream = undefined; page.contentStreamRef = undefined; }
+      const before = contentRefs(page, out.context);
       if (watermark.on) { const c = document.createElement('canvas'); c.width = Math.round(W * 2); c.height = Math.round(H * 2); paintWatermark(c.getContext('2d'), c.width, c.height); const im = await out.embedPng(c.toDataURL('image/png')); page.drawImage(im, {x: 0, y: 0, width: W, height: H}); }
       for (const o of objs.filter(x => x.page === i)) {
         if (o.type === 'text') { const t = textPng(o, W), im = await out.embedPng(t.png); page.drawImage(im, {x: o.x * W, y: H - o.y * H - t.h, width: t.w, height: t.h}); }
@@ -2792,14 +2862,19 @@ renderFormList(); renderFormLayout(); renderCustomers(); loadSavedForms(); ai();
         }
         else { const im = o.src.startsWith('data:image/jpeg') ? await out.embedJpg(o.src) : await out.embedPng(o.src), w = o.w * W, hh = w * o.ar; page.drawImage(im, {x: o.x * W, y: H - o.y * H - hh, width: w, height: hh}); }
       }
+      const after = contentRefs(page, out.context); rec.pages.push({len: after.length, ours: after.map((r, k) => before.includes(r) ? -1 : k).filter(k => k >= 0)});
     }
+    rec.fields = out.getForm().getFields().map(f => f.getName());
+    const fillData = src && getData(src, FILL_KEY); if (fillData) putData(out, FILL_KEY, fillData);
+    putData(out, EDIT_KEY, rec);
     return out.save();
   }
   async function finish() {
     const btn = q('#mkDone'); btn.disabled = true; btn.textContent = 'Making PDF…';
     let bytes; try { bytes = await buildPdf(); } catch (e) { console.error(e); btn.disabled = false; btn.textContent = 'Finish & send'; return say('Could not make the PDF. Try again.'); }
     if (doc.after) { try { bytes = await doc.after(bytes); } catch (e) { console.error(e); btn.disabled = false; btn.textContent = 'Finish & send'; return say(e.message || 'Could not make the PDF.'); } }
-    showResult(bytes, {name: doc.name, back: doc.back, pages: doc.pages.length, editable: true});
+    addRecent('edit', doc.name, bytes);
+    showResult(bytes, {name: doc.name, back: doc.back, pages: doc.pages.length, editable: true, check: true});
   }
   /* finished file: send through the share sheet or download. Used by the editor and by every PDF tool. */
   function showResult(bytes, opt) {
@@ -2813,6 +2888,7 @@ renderFormList(); renderFormLayout(); renderCustomers(); loadSavedForms(); ai();
       <div class="card result" style="max-width:520px;margin-top:14px">
         <div class="f"><label for="resName">File name</label><input id="resName" value="${escH(base)}"></div>
         <p class="note" id="resSize" style="margin:0"></p>
+        ${opt.check ? `<p class="res-check"><b>Check before sending.</b> ${CHECK_NOTE} A copy stays in Recent on this phone for 7 days, so you can open it and fix a mistake.</p>` : ''}
         <button class="btn primary big" id="resShare">Send to WhatsApp, email or Google Drive</button>
         <button class="btn big" id="resDl">Download / save to Files</button>
         <p class="note" id="resHelp" style="margin:0"></p>
@@ -2835,7 +2911,7 @@ renderFormList(); renderFormLayout(); renderCustomers(); loadSavedForms(); ai();
   const pdfBtn = q('#btnPdf');
   if (pdfBtn) {
     const b = h(`<button class="btn" id="btnSign">Sign &amp; mark up</button>`); pdfBtn.before(b);
-    b.onclick = async () => { const c = cur(); if (!c) return say('Select a customer first.'); b.disabled = true; try { const {bytes} = await fillFor(c); await openMarkup({pdf: bytes, name: fileName(c), back: 'fill'}); } finally { b.disabled = false; } };
+    b.onclick = async () => { const c = cur(); if (!c) return say('Select a customer first.'); b.disabled = true; try { const {bytes} = await fillFor(c); await openMarkup({pdf: await tagFill(bytes, c), name: fileName(c), back: 'fill', fresh: true}); } finally { b.disabled = false; } };
   }
   let lastField = null;
   q('#p3').addEventListener('focusin', e => { if (e.target.matches('input[data-k]')) lastField = e.target; });
@@ -2847,6 +2923,59 @@ renderFormList(); renderFormLayout(); renderCustomers(); loadSavedForms(); ai();
     const g = meBar.querySelector('[data-go]'); if (g) g.onclick = () => setMode('profile');
   }
   renderMeBar();
+
+  /* ---------------- Recent: finished forms stay on this device for 7 days, so a mistake found later can be fixed ---------------- */
+  /* Kept in this phone's storage only (IndexedDB "rff-recent"), never uploaded. Removed after 7 days, by Delete, or on Sign out. */
+  const RECENT_DAYS = 7;
+  const CHECK_NOTE = 'Check every page before you send: names, IC numbers, dates, ticks and signatures.';
+  const RDB = {
+    db: null,
+    open() { return this.db || (this.db = new Promise((res, rej) => { const r = indexedDB.open('rff-recent', 1); r.onupgradeneeded = () => r.result.createObjectStore('files', {keyPath: 'id'}); r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); })); },
+    async run(mode, fn) { try { const db = await this.open(); return await new Promise((res, rej) => { const t = db.transaction('files', mode), r = fn(t.objectStore('files')); t.oncomplete = () => res(r && r.result); t.onerror = () => rej(t.error); }); } catch (e) { return null; } },
+    all() { return this.run('readonly', s => s.getAll()); }, put(x) { return this.run('readwrite', s => s.put(x)); }, del(id) { return this.run('readwrite', s => s.delete(id)); }
+  };
+  async function recentList() {
+    const now = Date.now(), keep = [];
+    for (const x of (await RDB.all()) || []) { if (now - x.at > RECENT_DAYS * 864e5) await RDB.del(x.id); else keep.push(x); }
+    return keep.sort((a, b) => b.at - a.at);
+  }
+  async function addRecent(kind, name, bytes) {
+    const nm = String(name || 'Document').replace(/\.pdf$/i, ''), buf = bytes instanceof Uint8Array ? bytes.slice().buffer : bytes;
+    await RDB.put({id: kind + ':' + nm.toLowerCase(), kind, name: nm, at: Date.now(), checked: false, bytes: buf}); refreshRecent();
+  }
+  const whenStr = ms => new Date(ms).toLocaleString('en-GB', {day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit', hour12: true, timeZone: 'Asia/Kuala_Lumpur'});
+  const daysLeft = at => { const d = Math.ceil((at + RECENT_DAYS * 864e5 - Date.now()) / 864e5); return d <= 1 ? 'deleted within a day' : d + ' days left'; };
+  const recentHosts = new Set();
+  function refreshRecent() { recentHosts.forEach(hst => { if (hst.isConnected) recentCard(hst); else recentHosts.delete(hst); }); }
+  async function recentCard(hst) {
+    recentHosts.add(hst);
+    const list = await recentList();
+    if (!list.length) { hst.innerHTML = ''; hst.hidden = true; return; }
+    hst.hidden = false;
+    const todo = list.filter(x => !x.checked).length;
+    hst.innerHTML = `<div class="card recent">
+      <div class="row" style="justify-content:space-between"><h3 style="margin:0">Recent · kept 7 days</h3><span class="note" style="margin:0">On this phone only</span></div>
+      <p class="note rc-warn">${todo ? `<b>${todo} not checked yet.</b> ` : ''}${CHECK_NOTE} Found a mistake? Tap Open &amp; fix, correct it, then send again.</p>
+      <ul class="rclist">${list.map(x => `<li data-id="${escH(x.id)}">
+        <div class="rc-nm"><b>${escH(x.name)}</b><span>${x.kind === 'fill' ? 'Filled form' : 'Edited PDF'} · ${escH(whenStr(x.at))} · ${daysLeft(x.at)}</span></div>
+        <div class="rc-act"><button class="btn sm primary" data-a="open">Open &amp; fix</button><button class="btn sm" data-a="send">Send</button><button class="btn sm rc-chk" data-a="chk" aria-pressed="${!!x.checked}">${x.checked ? '✓ Checked' : 'Mark checked'}</button><button class="btn ghost sm" data-a="del">Delete</button></div></li>`).join('')}</ul></div>`;
+    hst.querySelectorAll('[data-a]').forEach(b => b.onclick = async () => {
+      const x = list.find(y => y.id === b.closest('li').dataset.id); if (!x) return;
+      const bytes = new Uint8Array(x.bytes);
+      if (b.dataset.a === 'open') {
+        b.disabled = true;
+        try {
+          if (x.kind === 'fill' && typeof reopenFilled === 'function') { go(1); if (await reopenFilled(bytes, x.name + '.pdf')) return; }
+          await openMarkup({pdf: bytes, name: x.name, back: window.__rffTools ? 'tools' : 'scan'});
+        } catch (e) { console.error(e); say('This file could not be opened.'); } finally { b.disabled = false; }
+      }
+      if (b.dataset.a === 'send') { const f = new File([bytes], x.name.replace(/[\\/:*?"<>|]+/g, '_') + '.pdf', {type: 'application/pdf'}); if (canShareFile(f)) { try { await navigator.share({files: [f], title: f.name}); } catch (e) { if (e.name !== 'AbortError') downloadFile(f); } } else downloadFile(f); }
+      if (b.dataset.a === 'chk') { x.checked = !x.checked; await RDB.put(x); refreshRecent(); }
+      if (b.dataset.a === 'del') { if (!b.dataset.armed) { b.dataset.armed = 1; b.textContent = 'Tap again'; return; } await RDB.del(x.id); refreshRecent(); }
+    });
+  }
+  { const slot = h('<div id="recentFill" hidden style="margin:0 0 16px"></div>'), tb = q('#p1 .teamband'); if (tb) tb.after(slot); else q('#p1').prepend(slot); recentCard(slot); }
+  window.__rffRecent = {add: addRecent, card: recentCard, note: CHECK_NOTE};
   window.__rff = {getSignature, openMarkup, showResult, downloadFile, canShareFile, say, h, escH, today, uidT, cap, setMode, profile: () => profile, mode: () => mode};
 })();
 </script>
@@ -2942,6 +3071,7 @@ renderFormList(); renderFormLayout(); renderCustomers(); loadSavedForms(); ai();
       <p class="lede">Pick a tool, then choose your file. Files stay on this phone, except with Convert and AI tools, which use the REDEFINE team server.</p>
       ${TOOLS.map(([g, list]) => `<div class="tl-group">${g}</div><div class="tl-grid">${list.map(([k, t, d, ic, col]) => `<button class="tl-card" data-t="${k}"><span class="tl-ico" style="background:${col}">${ic}</span><b>${t}</b><span>${d}</span></button>`).join('')}</div>`).join('')}`;
     host.querySelectorAll('[data-t]').forEach(b => b.onclick = () => open(b.dataset.t));
+    if (window.__rffRecent) { const r = document.createElement('div'); r.hidden = true; r.style.margin = '14px 0'; host.querySelector('.lede').after(r); window.__rffRecent.card(r); }
     window.scrollTo({top: 0});
   }
   function screen(title, desc, body) {
@@ -3105,7 +3235,7 @@ renderFormList(); renderFormLayout(); renderCustomers(); loadSavedForms(); ai();
       `<div class="row"><button class="btn primary" id="edPick">Choose a PDF or photo</button></div>`);
     q('#edPick').onclick = () => picker('application/pdf,.pdf,image/*', true, async fs => {
       st.className = 'status busy'; st.textContent = 'Opening…';
-      try { const pdf = fs.length === 1 && isPdf(fs[0]) ? await bytesOf(fs[0]) : await filesToPdf(fs); await loadLib(pdf); await openMarkup({pdf, name: baseName(fs[0].name) + (kind === 'sign' ? ' signed' : kind === 'form' ? ' form' : ''), back: 'tools', hint: HINTS[kind], watermark: kind === 'watermark'}); }
+      try { const pdf = fs.length === 1 && isPdf(fs[0]) ? await openable(await bytesOf(fs[0])) : await filesToPdf(fs); await openMarkup({pdf, name: baseName(fs[0].name) + (kind === 'sign' ? ' signed' : kind === 'form' ? ' form' : ''), back: 'tools', hint: HINTS[kind], watermark: kind === 'watermark'}); }
       catch (e) { fail(st, e); }
     });
   }
@@ -3138,6 +3268,12 @@ renderFormList(); renderFormLayout(); renderCustomers(); loadSavedForms(); ai();
 
   /* ---------------- Protect ---------------- */
   let CantooLib = null;
+  async function openable(b) {
+    try { await PDFLib.PDFDocument.load(b); return b; } catch (e) { if (!/encrypt/i.test(e.message)) throw new Error('This PDF could not be opened.'); }
+    const L = await cantoo();
+    try { return await (await L.PDFDocument.load(b, {password: ''})).save(); } catch (e) { throw new Error('This PDF has a password. Use Unlock in PDF tools to remove it first, then try again.'); }
+  }
+  window.__rffOpenable = openable;
   async function cantoo() {
     if (CantooLib) return CantooLib;
     const keep = window.PDFLib; await loadScript('https://cdn.jsdelivr.net/npm/@cantoo/pdf-lib@2.9.2/dist/pdf-lib.min.js'); CantooLib = window.PDFLib; window.PDFLib = keep; return CantooLib;
