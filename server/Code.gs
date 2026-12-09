@@ -587,11 +587,83 @@ function ioAsk(q) {
    OpenAI (OPENAI_API_KEY, MODEL), which caches the repeated knowledge-base prefix automatically.
    Without the uploaded file the question goes to the normal library search instead. Questions are not stored. */
 var IO_KB = {
-  uw: {file: 'nnaio_kb_uw.md', stage: 'nb', title: 'Field Underwriting Guide V102026 (Oct 2026)', head: /^# No Need to Ask I\/O . Underwriting knowledge base/},
-  cs: {file: 'nnaio_kb_cs.md', stage: 'cs', title: 'Customer Service Manual (GE guides and FAQs)', head: /^# No Need to Ask I\/O . Customer service knowledge base/}
+  uw: {file: 'nnaio_kb_uw.md', stage: 'nb', title: 'Field Underwriting Guide V102026 (Oct 2026)', head: /^# No Need to Ask I\/O . Underwriting knowledge base/, cond: true},
+  cs: {file: 'nnaio_kb_cs.md', stage: 'cs', title: 'Customer Service Manual (GE guides and FAQs)', head: /^# No Need to Ask I\/O . Customer service knowledge base/, pick: true}
 };
+/* Customer service is large (about 137k tokens), so it is not sent whole: Part 0 (rules, where to look, most-asked
+   facts) always goes, plus only the topic sections ("## 2.4 ...") that a small first AI call picks from the topic list.
+   If picking fails, keyword matching picks; if that finds nothing either, the whole knowledge base goes as before. */
+var IO_KB_PICK_MAX = 4, IO_KB_PICK_CHARS = 90000;
+function ioKbSplit(text) {
+  var lines = text.split('\n'), head = [], secs = [], cur = null, part = null;
+  lines.forEach(function (l) {
+    var h1 = /^# (\d+)\. /.exec(l), h2 = /^## (\d+\.\d+) (.*)/.exec(l);
+    if (h1) { part = {title: l, intro: []}; cur = null; return; }
+    if (h2) { cur = {id: h2[1], h: h2[2], subs: [], lines: [l], part: part}; secs.push(cur); return; }
+    if (cur) { cur.lines.push(l); var h3 = /^### (.*)/.exec(l); if (h3) cur.subs.push(h3[1].slice(0, 60)); }
+    else if (part) part.intro.push(l);
+    else head.push(l);
+  });
+  return {head: head.join('\n'), secs: secs};
+}
+function ioKbIndex(secs) {
+  return secs.map(function (x) { return x.id + ' ' + x.h + (x.subs.length ? ' [' + x.subs.join('; ') + ']' : ''); }).join('\n');
+}
+function ioKbKeywordPick(secs, words) {
+  var ws = (words.toLowerCase().match(/[a-z0-9]{3,}/g) || []).filter(function (w) { return !/^(the|and|for|can|how|what|client|policy|want|wants|does|need|with|his|her|from|this|that|our|any|are|was|has|have|who|when|will|may)$/.test(w); });
+  return secs.map(function (x) {
+    var h = x.h.toLowerCase(), sub = x.subs.join(' ').toLowerCase(), sc = 0;
+    ws.forEach(function (w) { if (h.indexOf(w) >= 0) sc += 5; if (sub.indexOf(w) >= 0) sc += 1; });
+    return {id: x.id, sc: sc};
+  }).filter(function (x) { return x.sc >= 5; }).sort(function (a, b) { return b.sc - a.sc; }).slice(0, 3).map(function (x) { return x.id; });
+}
+function ioKbPickAI(index, convo) {
+  var key = prop('OPENAI_API_KEY'); if (!key) return null;
+  var res = UrlFetchApp.fetch('https://api.openai.com/v1/responses', {
+    method: 'post', contentType: 'application/json', muteHttpExceptions: true,
+    headers: {Authorization: 'Bearer ' + key},
+    payload: JSON.stringify({
+      model: prop('MODEL') || 'gpt-6.1-terra', store: false, max_output_tokens: 2000, reasoning: {effort: 'low'},
+      instructions: 'TOPIC LIST of a Great Eastern Life Malaysia customer service knowledge base (id, title, [sub-headings]):\n' + index +
+        '\n\nPick the topics needed to answer the agent\'s latest question, using the earlier questions for context. The question may be in English, Chinese or Malay. Return up to ' + IO_KB_PICK_MAX + ' ids, most relevant first; include a related topic only if the answer likely needs it. Return an empty list if no topic fits.',
+      text: {format: {type: 'json_schema', name: 'pick', strict: true, schema: {type: 'object', additionalProperties: false, required: ['ids'], properties: {ids: {type: 'array', items: {type: 'string'}}}}}},
+      input: convo
+    })
+  });
+  if (res.getResponseCode() !== 200) { console.error('kb pick status ' + res.getResponseCode()); return null; }
+  var msg = JSON.parse(res.getContentText()), text = '';
+  (msg.output || []).forEach(function (it) { if (it.type === 'message') (it.content || []).forEach(function (c) { if (c.type === 'output_text') text += c.text; }); });
+  try { return JSON.parse(text).ids || []; } catch (e) { return null; }
+}
+/* Returns the text to send: Part 0 + the picked sections (each with its part heading), or the whole file. */
+function ioKbSelect(kbText, question, history, att) {
+  var sp = ioKbSplit(kbText); if (sp.secs.length < 5) return {text: kbText, picked: 'all'};
+  var convo = history.map(function (t) { return 'Earlier question: ' + t.q; }).concat([(att.doc ? 'Attached PDF starts: ' + att.doc.slice(0, 1500) + '\n' : '') + 'Latest question: ' + question]).join('\n');
+  var ids = null; try { ids = ioKbPickAI(ioKbIndex(sp.secs), convo); } catch (e) { console.error('kb pick ' + e); }
+  var how = 'ai';
+  if (!ids) { ids = ioKbKeywordPick(sp.secs, convo); how = 'keywords'; }
+  var byId = {}; sp.secs.forEach(function (x) { byId[x.id] = x; });
+  var chosen = [], size = 0, seen = {};
+  ids.forEach(function (id) {
+    var x = byId[String(id).trim()]; if (!x || seen[x.id] || chosen.length >= IO_KB_PICK_MAX) return;
+    var t = x.lines.join('\n'); if (chosen.length && size + t.length > IO_KB_PICK_CHARS) return;
+    seen[x.id] = 1; chosen.push(x); size += t.length;
+  });
+  if (!chosen.length) {
+    if (how === 'ai' && !att.images.length) return {text: sp.head, picked: 'none (Part 0 only)'}; // nothing fits: Part 0 lists what is not covered
+    return {text: kbText, picked: 'all'};
+  }
+  var parts = [], body = [];
+  chosen.sort(function (a, b) { return sp.secs.indexOf(a) - sp.secs.indexOf(b); }).forEach(function (x) {
+    if (x.part && parts.indexOf(x.part) < 0) { parts.push(x.part); body.push(x.part.title + '\n' + x.part.intro.join('\n')); }
+    body.push(x.lines.join('\n'));
+  });
+  var note = '\n\n---\nONLY THESE TOPIC SECTIONS OF THE KNOWLEDGE BASE ARE INCLUDED BELOW (picked for this question: ' + chosen.map(function (x) { return x.id; }).join(', ') +
+    '). Other topics exist (' + sp.secs.length + ' in all). If the question needs a topic that is not included, say which topic the agent should ask about instead of guessing.\n\n';
+  return {text: sp.head + note + body.join('\n\n'), picked: how + ' ' + chosen.map(function (x) { return x.id; }).join(',')};
+}
 var IO_KB_SCHEMA = {type: 'object', additionalProperties: false,
-  required: ['kind', 'question', 'options', 'title', 'answer', 'steps', 'notes', 'refs', 'confidence'],
+  required: ['kind', 'question', 'options', 'title', 'answer', 'steps', 'notes', 'refs', 'confidence', 'condition'],
   properties: {
     kind: {type: 'string', enum: ['steps', 'info', 'not_covered', 'clarify']},
     question: {type: 'string'}, options: {type: 'array', items: {type: 'string'}},
@@ -599,7 +671,10 @@ var IO_KB_SCHEMA = {type: 'object', additionalProperties: false,
     steps: {type: 'array', items: {type: 'object', additionalProperties: false, required: ['t', 'path'], properties: {t: {type: 'string'}, path: {type: 'array', items: {type: 'string'}}}}},
     notes: {type: 'array', items: {type: 'string'}},
     refs: {type: 'array', items: {type: 'string'}},
-    confidence: {type: 'string', enum: ['high', 'medium', 'low']}
+    confidence: {type: 'string', enum: ['high', 'medium', 'low']},
+    condition: {type: 'object', additionalProperties: false, required: ['name', 'page', 'considerations', 'requirements', 'best', 'worst'],
+      properties: {name: {type: 'string'}, page: {type: 'string'}, considerations: {type: 'array', items: {type: 'string'}},
+        requirements: {type: 'array', items: {type: 'string'}}, best: {type: 'string'}, worst: {type: 'string'}}}
   }};
 function ioKbFor(cat, stage) {
   var d = IO_KB[cat]; if (!d || stage !== d.stage || !(prop('ANTHROPIC_API_KEY') || prop('OPENAI_API_KEY'))) return null;
@@ -613,6 +688,7 @@ function ioKbRules(def) {
     'Ask first if unsure: if the answer depends on a missing fact (age, product family, policy type, which transaction), either give the general rule and ask for the fact in "notes", or, if no useful answer is possible, set kind "clarify" with ONE short question in "question" and 2-4 likely replies in "options" (then leave steps empty). If the conversation shows you already asked, answer now and state the assumption.',
     'Reply in the language the agent used (English, Chinese or Malay). Keep product names, form names and codes in English as written.',
     'Never repeat client personal data (names, IC, addresses, phone, policy or account numbers) from attachments or the question; say "the client" or "this policy". Read attached photos or PDF text only for the details of this case.',
+    def.cond ? 'MEDICAL CONDITION QUESTIONS ("can a client with <illness or condition> buy insurance?", "what happens if he applies with ...?"): answer from that condition\'s table in Part 5 (Medical impairments) and fill "condition" from it: "name" = the condition as the guide names it (English and Chinese), "page" = e.g. "FUG p.56", "considerations" = the UNDERWRITING CONSIDERATIONS ("Underwriter looks at") items, "requirements" = the UNDERWRITING REQUIREMENTS items, "best" = the Best case and "worst" = the Worst case, each copied faithfully without changing the meaning (you may translate them into the agent\'s language, keeping codes like ME, MAR, GE6, Life/TPD/DD/H&S in English). Then "answer" = 1-2 sentences: whether the client can apply, the best case and the worst case; "steps" = [] (the requirements are already in "condition"); "notes" = the facts to collect from the client (TOADS: treatment, onset, age, diagnosis, severity, date of last episode, current status) and "final decision is by underwriting". If the condition is in the "postponed upfront" or "declined upfront" quick rules, say that in "answer". If the guide has no table for the condition, use kind "not_covered" and leave "condition" empty. For every other question leave "condition" empty: name "", page "", empty lists, best "", worst "".' : 'Always leave "condition" empty: name "", page "", empty lists, best "", worst "".',
     'Fill the JSON: "title" short title; "answer" the direct answer in 1-3 sentences; "steps" = what to prepare or do, one item each (each {"t": text, "path": ePartner menu path as a list if the knowledge base gives one, else []}); "notes" = watch-outs, conditions, the missing facts you need, and for any outcome question "final decision is by underwriting" or by Customer Service; "refs" = the page numbers or document names and dates you used, e.g. "FUG p.13" or "Guide: Policy Loan, 3 Mar"; "confidence" high only when the knowledge base states it directly. For "clarify" fill "question" and "options"; otherwise leave "question" empty and "options" [].'
   ].join('\n');
 }
@@ -622,9 +698,11 @@ function ioAskKb(kb, question, history, att, stage, cat) {
   var last = att.images.map(function (b64) { return {type: 'image', source: {type: 'base64', media_type: 'image/jpeg', data: b64}}; });
   last.push({type: 'text', text: (att.doc ? 'ATTACHED PDF TEXT (from the agent, not a GE source):\n' + att.doc + '\n\n' : '') + 'AGENT QUESTION: ' + question});
   messages.push({role: 'user', content: last});
+  if (kb.def.pick) { var sel = ioKbSelect(kb.text, question, history, att); console.log('kb pick ' + sel.picked + ' chars ' + sel.text.length); kb = {def: kb.def, text: sel.text}; }
   var r = prop('ANTHROPIC_API_KEY') ? askClaude(kb.text, ioKbRules(kb.def), messages) : askOpenAIKb(kb.text, ioKbRules(kb.def), history, att, question), a;
   try { a = JSON.parse(r.text); } catch (e) { fail('empty_completion'); }
   var refs = (a.refs || []).map(function (x) { return String(x).slice(0, 160); }).slice(0, 12);
+  if (!a.condition || !a.condition.name) delete a.condition;
   a.sources = refs.map(function (x, i) { return i + 1; }); a.guide = null; a.stage = stage === 'cs' ? 'in_force' : 'before_in_force'; delete a.refs;
   return {text: JSON.stringify(a), truncated: r.truncated, stage: stage, cat: cat, kb: true, sources: refs.map(function (x) { return {s: kb.def.title, h: x}; })};
 }
