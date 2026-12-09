@@ -4,7 +4,7 @@
 
    Script properties (Project Settings > Script properties):
      OPENAI_API_KEY     required
-    ANTHROPIC_API_KEY  optional, No Need Ask IO: Underwriting and Customer service questions are answered by Claude from the uploaded knowledge base
+    ANTHROPIC_API_KEY  optional, No Need Ask IO: Underwriting and Customer service knowledge-base questions go to Claude instead of OpenAI
     CLAUDE_MODEL       optional (default claude-opus-5-5)
      TEAM_CODE          required, the code agents sign in with
      OWNER_CODE         required, your own code; it can remove any form
@@ -583,8 +583,9 @@ function ioAsk(q) {
    A question asked from the Underwriting category (stage before in force) or the Customer service category
    (stage in force) is answered by Claude with that category's whole knowledge base as the system prompt.
    The knowledge base block is prompt-cached (1 hour), so repeat questions read it at a fraction of the price.
-   It is never sent for other categories. Needs ANTHROPIC_API_KEY and the uploaded file; without either,
-   the question goes to the normal library search instead. Questions are not stored. */
+   It is never sent for other categories. Answered by Claude when ANTHROPIC_API_KEY is set, otherwise by
+   OpenAI (OPENAI_API_KEY, MODEL), which caches the repeated knowledge-base prefix automatically.
+   Without the uploaded file the question goes to the normal library search instead. Questions are not stored. */
 var IO_KB = {
   uw: {file: 'nnaio_kb_uw.md', stage: 'nb', title: 'Field Underwriting Guide V102026 (Oct 2026)', head: /^# No Need to Ask I\/O . Underwriting knowledge base/},
   cs: {file: 'nnaio_kb_cs.md', stage: 'cs', title: 'Customer Service Manual (GE guides and FAQs)', head: /^# No Need to Ask I\/O . Customer service knowledge base/}
@@ -601,7 +602,7 @@ var IO_KB_SCHEMA = {type: 'object', additionalProperties: false,
     confidence: {type: 'string', enum: ['high', 'medium', 'low']}
   }};
 function ioKbFor(cat, stage) {
-  var d = IO_KB[cat]; if (!d || stage !== d.stage || !prop('ANTHROPIC_API_KEY')) return null;
+  var d = IO_KB[cat]; if (!d || stage !== d.stage || !(prop('ANTHROPIC_API_KEY') || prop('OPENAI_API_KEY'))) return null;
   var f = ioFile(d.file); if (!f) return null;
   return {def: d, text: f.getBlob().getDataAsString()};
 }
@@ -621,11 +622,49 @@ function ioAskKb(kb, question, history, att, stage, cat) {
   var last = att.images.map(function (b64) { return {type: 'image', source: {type: 'base64', media_type: 'image/jpeg', data: b64}}; });
   last.push({type: 'text', text: (att.doc ? 'ATTACHED PDF TEXT (from the agent, not a GE source):\n' + att.doc + '\n\n' : '') + 'AGENT QUESTION: ' + question});
   messages.push({role: 'user', content: last});
-  var r = askClaude(kb.text, ioKbRules(kb.def), messages), a;
+  var r = prop('ANTHROPIC_API_KEY') ? askClaude(kb.text, ioKbRules(kb.def), messages) : askOpenAIKb(kb.text, ioKbRules(kb.def), history, att, question), a;
   try { a = JSON.parse(r.text); } catch (e) { fail('empty_completion'); }
   var refs = (a.refs || []).map(function (x) { return String(x).slice(0, 160); }).slice(0, 12);
   a.sources = refs.map(function (x, i) { return i + 1; }); a.guide = null; a.stage = stage === 'cs' ? 'in_force' : 'before_in_force'; delete a.refs;
   return {text: JSON.stringify(a), truncated: r.truncated, stage: stage, cat: cat, kb: true, sources: refs.map(function (x) { return {s: kb.def.title, h: x}; })};
+}
+/* OpenAI Responses API with the knowledge base first in the instructions, so the repeated prefix is cached by OpenAI. */
+function askOpenAIKb(kbText, rules, history, att, question) {
+  var key = prop('OPENAI_API_KEY'); if (!key) fail('no_api_key');
+  underDailyLimit();
+  var input = [];
+  history.forEach(function (t) { input.push({role: 'user', content: t.q}); input.push({role: 'assistant', content: t.a || '(I showed a step-by-step guide.)'}); });
+  var last = [{type: 'input_text', text: (att.doc ? 'ATTACHED PDF TEXT (from the agent, not a GE source):\n' + att.doc + '\n\n' : '') + 'AGENT QUESTION: ' + question}];
+  att.images.forEach(function (b64) { last.push({type: 'input_image', image_url: 'data:image/jpeg;base64,' + b64, detail: 'high'}); });
+  input.push({role: 'user', content: last});
+  var res = UrlFetchApp.fetch('https://api.openai.com/v1/responses', {
+    method: 'post', contentType: 'application/json', muteHttpExceptions: true,
+    headers: {Authorization: 'Bearer ' + key},
+    payload: JSON.stringify({
+      model: prop('MODEL') || 'gpt-6.1-terra',
+      store: false,
+      max_output_tokens: 16000,
+      reasoning: {effort: 'medium'},
+      instructions: kbText + '\n\n---\n\n' + rules,
+      text: {format: {type: 'json_schema', name: 'io_answer', schema: IO_KB_SCHEMA, strict: true}},
+      input: input
+    })
+  });
+  var status = res.getResponseCode(), body = res.getContentText();
+  if (status === 401) fail('bad_api_key');
+  if (status === 404 || status === 403) fail('bad_model');
+  if (status === 429) fail(/insufficient_quota/.test(body) ? 'no_credit' : 'rate_limited');
+  if (status === 413) fail('prompt_too_large');
+  if (status !== 200) { console.error('openai kb status ' + status + ' ' + body.slice(0, 300)); fail('upstream_error'); }
+  var msg = JSON.parse(body), text = '';
+  (msg.output || []).forEach(function (item) {
+    if (item.type !== 'message') return;
+    (item.content || []).forEach(function (c) { if (c.type === 'refusal') fail('refused'); if (c.type === 'output_text') text += c.text; });
+  });
+  if (msg.incomplete_details && msg.incomplete_details.reason === 'content_filter') fail('refused');
+  console.log('openai kb usage ' + JSON.stringify(msg.usage || {})); // input_tokens_details.cached_tokens > 0 = the knowledge base came from the cache
+  if (!text) fail('empty_completion');
+  return {text: text, truncated: msg.status === 'incomplete'};
 }
 /* Claude Messages API (raw HTTP: Apps Script has no SDK). The first system block (the knowledge base) is cached. */
 function askClaude(kbText, rules, messages) {
