@@ -868,23 +868,40 @@ let selSlot = null, addMode = false;
 
 /* ======================= PDF helpers ======================= */
 async function openPdf(bytes){ return pdfjsLib.getDocument({data: bytes.slice(), isEvalSupported:false}).promise; }
+/* Pages are laid out at once (so boxes on every page can be placed and tapped), but each page's picture is drawn only
+   when it scrolls near the screen, and long forms let go of pictures far off screen: a 30-page form would otherwise
+   use more memory than an iPhone allows. On a redraw, the pages in view are drawn before the swap, so typing doesn't flash. */
 async function renderPages(bytes, host, opts){
   opts = opts || {};
   const doc = await openPdf(bytes);
-  const width = Math.max(320, host.clientWidth || 600);
-  const frag = document.createDocumentFragment(); const out = [];
-  const n = Math.min(doc.numPages, opts.maxPages || 12);
+  const width = Math.max(320, host.clientWidth || 600), dpr = Math.min(2, window.devicePixelRatio || 1);
+  const n = Math.min(doc.numPages, opts.maxPages || 200), many = n > 10;
+  const inView = el => { const r = el.getBoundingClientRect(); return r.bottom > -200 && r.top < innerHeight + 200 && r.height > 0; };
+  const wanted = new Set([...host.querySelectorAll(':scope > .pg')].filter(inView).map(d => +d.dataset.page));
+  if (!wanted.size) [1, 2].forEach(i => wanted.add(i));
+  const frag = document.createDocumentFragment(), out = [], pages = [];
   for (let i = 1; i <= n; i++){
-    const page = await doc.getPage(i);
-    const vp1 = page.getViewport({scale:1});
-    const scale = (width / vp1.width) * Math.min(2, window.devicePixelRatio || 1);
-    const vp = page.getViewport({scale});
-    const div = document.createElement('div'); div.className = 'pg'; div.dataset.page = i;
-    const c = document.createElement('canvas'); c.width = Math.round(vp.width); c.height = Math.round(vp.height);
-    await page.render({canvasContext: c.getContext('2d'), viewport: vp}).promise;
-    div.appendChild(c); frag.appendChild(div); out.push({div, w: vp1.width, h: vp1.height});
+    const page = await doc.getPage(i), vp1 = page.getViewport({scale:1});
+    const div = document.createElement('div'); div.className = 'pg'; div.dataset.page = i; div.style.aspectRatio = vp1.width + ' / ' + vp1.height;
+    frag.appendChild(div); out.push({div, w: vp1.width, h: vp1.height}); pages.push(page);
   }
+  const draw = async (div, page) => {
+    if (div._pic) return; div._pic = true;
+    try {
+      const vp1 = page.getViewport({scale:1}), vp = page.getViewport({scale: width / vp1.width * dpr});
+      const c = document.createElement('canvas'); c.width = Math.round(vp.width); c.height = Math.round(vp.height);
+      await page.render({canvasContext: c.getContext('2d'), viewport: vp}).promise;
+      if (div._pic) div.prepend(c); else { c.width = c.height = 0; }
+    } catch(e){ div._pic = false; }
+  };
+  const release = div => { if (!div._pic) return; div._pic = false; const c = div.querySelector(':scope > canvas'); if (c){ c.width = c.height = 0; c.remove(); } };
+  await Promise.all([...wanted].filter(i => i <= n).map(i => draw(out[i - 1].div, pages[i - 1])));
+  if (host._io) host._io.disconnect();
   host.replaceChildren(frag);
+  if (host._doc && host._doc !== doc){ const old = host._doc; setTimeout(() => { try { old.destroy(); } catch(e){} }, 3000); }
+  host._doc = doc;
+  host._io = new IntersectionObserver(entries => entries.forEach(en => { const i = +en.target.dataset.page - 1; if (en.isIntersecting) draw(out[i].div, pages[i]); else if (many) release(out[i].div); }), {rootMargin: '1500px 0px'});
+  out.forEach(p => host._io.observe(p.div));
   return out;
 }
 async function pageImage(page, maxW){
@@ -1031,9 +1048,10 @@ async function detectSlots(bytes){
   return {slots, pageText, sizes, numPages: doc.numPages};
 }
 
-async function visionSlots(bytes, pages, startId){
+async function visionSlots(bytes, pages, startId, progress){
   const doc = await openPdf(bytes); const out = [];
-  for (const pn of pages){
+  for (const [k, pn] of pages.entries()){
+    if (progress) progress(k, pages.length);
     const page = await doc.getPage(pn); const vp = page.getViewport({scale:1});
     const img = await pageImage(page, 1600);
     const res = await askJSON(`The image is page ${pn} of a BLANK paper form. List every place where a person is meant to write or tick: character boxes, tick boxes, empty answer boxes and write-on lines. Skip signature areas.
@@ -1365,14 +1383,14 @@ async function selectForm(id){
 let layoutPages = [];
 async function renderFormLayout(){
   $('#mapTitle').textContent = form.name; $('#mapTools').hidden = form.kind === 'preset'; $('#mapLegend').hidden = form.kind === 'preset'; $('#insp').hidden = true;
-  layoutPages = await renderPages(formBytes, $('#formPages'), {maxPages: 8});
+  layoutPages = await renderPages(formBytes, $('#formPages'));
   drawSlots();
 }
 function drawSlots(){
   if (form.kind === 'preset'){ return; }
   layoutPages.forEach((pg, i) => {
     pg.div.querySelectorAll('.slot').forEach(n => n.remove());
-    pg.div.onclick = ev => { if (!addMode || ev.target !== pg.div.querySelector('canvas')) return; const r = pg.div.getBoundingClientRect(); const x = (ev.clientX - r.left) / r.width * pg.w, yTop = (ev.clientY - r.top) / r.height * pg.h;
+    pg.div.onclick = ev => { if (!addMode || (ev.target !== pg.div && ev.target !== pg.div.querySelector('canvas'))) return; const r = pg.div.getBoundingClientRect(); const x = (ev.clientX - r.left) / r.width * pg.w, yTop = (ev.clientY - r.top) / r.height * pg.h;
       const s = {id:'s' + (Date.now() % 1e7), page:i+1, kind:'box', x, y: pg.h - yTop - 14, w:140, h:14, lab:{}}; form.slots.push(s); addMode = false; layoutPages.forEach(p => p.div.classList.remove('adding')); selSlot = s.id; drawSlots(); saveFormSoon(); };
     form.slots.filter(s => s.page === i+1).forEach(s => {
       const ys = s.rows || [s.y]; const top = Math.max(...ys) + s.h, bot = Math.min(...ys);
@@ -1477,7 +1495,7 @@ async function onFormUpload(file){
     const det = await detectSlots(bytes);
     const thin = []; for (let p = 1; p <= det.numPages; p++) if (det.slots.filter(s => s.page === p).length < 3) thin.push(p);
     if (!(await ai())){ throw new Error('Claude is needed to understand a new form. Open this app on claude.ai.'); }
-    if (thin.length){ st.textContent = `Page ${thin.join(', ')} has no drawn boxes (a scan or photo). Asking Claude to locate the boxes by eye…`; det.slots.push(...await visionSlots(bytes, thin.slice(0, 6), det.slots.length + 1000)); }
+    if (thin.length){ st.textContent = `Page ${thin.join(', ')} has no drawn boxes (a scan or photo). Asking Claude to locate the boxes by eye…`; det.slots.push(...await visionSlots(bytes, thin.slice(0, 40), det.slots.length + 1000, (k, t) => { st.textContent = `Page ${thin[k]} has no drawn boxes (a scan or photo). AI is locating the boxes by eye: page ${k + 1} of ${t}…`; })); }
     if (!det.slots.length) throw new Error('No boxes or lines to write on were found in this form.');
     st.textContent = `Found ${det.slots.length} boxes. Claude is working out what goes in each (this can take 1–2 minutes)…`;
     const m = await mapForm(det, file.name.replace(/\.[^.]+$/, ''));
@@ -1540,7 +1558,7 @@ async function preview(){
   const n = ++pvN; $('#pvStatus').className = 'status busy'; $('#pvStatus').textContent = 'Filling…';
   try { const {bytes, issues} = await fillFor(c); if (n !== pvN) return; const extra = issuesFor(c).filter(i => form.kind !== 'preset' || !/^(Not found|Claude)/.test(i.msg) ? true : true);
     const seen = new Set(); showIssues([...(form.kind === 'preset' ? issues : issues), ...extra].filter(i => !seen.has(i.msg) && seen.add(i.msg)));
-    const pages = await renderPages(bytes, $('#pvPages'), {maxPages: 8}); if (n === pvN) drawFillTargets(pages, c); if (n === pvN){ $('#pvStatus').className = 'status'; $('#pvStatus').textContent = ''; } }
+    const pages = await renderPages(bytes, $('#pvPages')); if (n === pvN) drawFillTargets(pages, c); if (n === pvN){ $('#pvStatus').className = 'status'; $('#pvStatus').textContent = ''; } }
   catch(e){ console.error(e); $('#pvStatus').className = 'status'; $('#pvStatus').textContent = 'Could not fill: ' + e.message; }
 }
 
@@ -1550,7 +1568,7 @@ const isFilled = (c, key) => !!(S(c.values[key]) || (c.sigs && c.sigs[key]));
 const slotTop = s => Math.max(...(s.rows || [s.y])) + s.h, slotBot = s => Math.min(...(s.rows || [s.y]));
 function fillOrder(){
   const seen = new Set(), out = [];
-  form.slots.filter(s => s.key && s.page <= 8).sort((a, b) => a.page - b.page || Math.round(slotTop(b) / 8) - Math.round(slotTop(a) / 8) || a.x - b.x)
+  form.slots.filter(s => s.key).sort((a, b) => a.page - b.page || Math.round(slotTop(b) / 8) - Math.round(slotTop(a) / 8) || a.x - b.x)
     .forEach(s => { if (!seen.has(s.key)){ seen.add(s.key); out.push(s.key); } });
   return out;
 }

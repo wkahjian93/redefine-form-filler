@@ -603,13 +603,13 @@
     doc.pages.forEach((pg, i) => {
       const el = h(`<div class="mk-page" data-i="${i}"></div>`);
       if (pg.kind === 'img') { const img = new Image(); img.className = 'bg'; img.src = pg.canvas.toDataURL('image/jpeg', .8); img.alt = 'Page ' + (i + 1); el.appendChild(img); }
-      else { const c = document.createElement('canvas'); el.appendChild(c); const w = Math.min(1600, 900 * Math.min(2, devicePixelRatio || 1)), vp = pg.pg.getViewport({scale: w / pg.w}); c.width = vp.width; c.height = vp.height; pg.pg.render({canvasContext: c.getContext('2d'), viewport: vp}); }
+      else { el._pg = pg; if (i < 2) drawPdfPage(el); }
       el.style.aspectRatio = pg.w + ' / ' + pg.h;
       const wm = document.createElement('canvas'); wm.className = 'wm'; el.appendChild(wm);
       el.addEventListener('pointerdown', e => { activePage = i; if (e.target === el || e.target.classList.contains('bg') || e.target.tagName === 'CANVAS') { selId = null; drawObjs(); panel(); } });
       host.appendChild(el);
     });
-    drawWatermarks(); drawObjs(); panel();
+    drawWatermarks(); drawObjs(); panel(); watchPages();
     q('#mkBack').onclick = () => { view = 'pages'; if (doc.back === 'fill') { doc = null; go(3); } else if (doc.back === 'tools') { doc = null; objs = []; window.__rffTools.render(pTools); } else renderScan(); };
     q('#mkImgFile').onchange = async e => { const f = e.target.files[0]; e.target.value = ''; if (!f) return; try { const im = await imageData(f); addObj({type: 'img', src: im.src, w: .3, ar: im.ar}); } catch (err) { say('That picture could not be opened. Try a JPG or PNG.'); } };
     q('#mkShape').onclick = e => popMenu(e.currentTarget, [['rect', 'Rectangle'], ['ellipse', 'Circle'], ['line', 'Line'], ['arrow', 'Arrow'], ['highlight', 'Highlight']].map(([k, l]) => ({label: l, run: () => addObj({type: 'shape', kind: k, w: k === 'line' || k === 'arrow' ? .25 : .22, h: k === 'line' || k === 'arrow' ? .06 : k === 'highlight' ? .025 : .08, color: k === 'highlight' ? '#f7d000' : '#c62f3b', x: .3, y: .45})})));
@@ -626,6 +626,23 @@
     q('#mkMe').onclick = e => popMenu(e.currentTarget, myItems().map(it => ({label: it.label, sub: it.text, run: () => addObj({type: 'text', text: it.text, size: .024, color: '#0a1a4a'})})), 'Nothing saved yet. Add your details in My profile.');
     q('#mkWm').onclick = () => { watermark.on = !watermark.on; q('#mkWm').setAttribute('aria-pressed', String(watermark.on)); selId = watermark.on ? 'wm' : null; drawWatermarks(); panel(); };
     q('#mkDone').onclick = finish;
+  }
+  /* PDF pages in the editor are drawn as they scroll near, and let go far off screen on long documents (iPhone memory) */
+  function drawPdfPage(el) {
+    if (el._pic || !el._pg) return; el._pic = true;
+    const pg = el._pg, w = Math.min(1600, 900 * Math.min(2, devicePixelRatio || 1)), vp = pg.pg.getViewport({scale: w / pg.w});
+    const c = document.createElement('canvas'); c.width = vp.width; c.height = vp.height; el.prepend(c);
+    pg.pg.render({canvasContext: c.getContext('2d'), viewport: vp}).promise.catch(() => {});
+  }
+  let pageIO = null;
+  function watchPages() {
+    if (pageIO) pageIO.disconnect();
+    const els = [...document.querySelectorAll('#mkPages .mk-page')], many = els.length > 8;
+    pageIO = new IntersectionObserver(es => es.forEach(en => {
+      if (en.isIntersecting) drawPdfPage(en.target);
+      else if (many && en.target._pic && en.target._pg) { en.target._pic = false; const c = en.target.querySelector(':scope > canvas:not(.wm)'); if (c) { c.width = c.height = 0; c.remove(); } }
+    }), {rootMargin: '1500px 0px'});
+    els.forEach(el => pageIO.observe(el));
   }
   function visiblePage() {
     const pages = [...document.querySelectorAll('.mk-page')]; let best = activePage, bestV = -1;
