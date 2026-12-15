@@ -372,6 +372,29 @@ function kbPut(text) {
    nnaio_lib_N.json  = ePartner text library (internal PDFs); never leaves the server, only searched here.
    Both are uploaded by the owner code from the app. Questions are not stored. */
 function ioFile(name) { var it = folder().getFilesByName(name); return it.hasNext() ? it.next() : null; }
+/* Reads several files of the data folder at once (Drive API in parallel) instead of one after another.
+   File ids are remembered for an hour (a missing file for 10 minutes), so the slow name lookup runs rarely.
+   Same text as getBlob().getDataAsString(); null = no such file. Falls back to the plain one-by-one read. */
+function ioReadMany(names) {
+  var cache = CacheService.getScriptCache(), ids = names.map(function (n) { return cache.get('fid:' + n); });
+  if (ids.some(function (id) { return !id; })) {
+    var found = {}, it = folder().searchFiles("title contains 'nnaio_' and trashed = false");
+    while (it.hasNext()) { var x = it.next(); if (!found[x.getName()]) found[x.getName()] = x.getId(); }
+    ids = names.map(function (n) { var id = found[n] || 'none'; cache.put('fid:' + n, id, id === 'none' ? 600 : 3600); return id; });
+  }
+  var slow = function () { return names.map(function (n) { var x = ioFile(n); return x ? x.getBlob().getDataAsString() : null; }); };
+  if (cache.get('io_noapi')) return slow();
+  var auth = {Authorization: 'Bearer ' + ScriptApp.getOAuthToken()}, reqs = [], at = [], out = names.map(function () { return null; });
+  ids.forEach(function (id, i) { if (id !== 'none') { at.push(i); reqs.push({url: 'https://www.googleapis.com/drive/v3/files/' + id + '?alt=media', headers: auth, muteHttpExceptions: true}); } });
+  var res = reqs.length ? UrlFetchApp.fetchAll(reqs) : [], bad = 0;
+  res.forEach(function (r, k) { if (r.getResponseCode() === 200) out[at[k]] = r.getContentText('UTF-8'); else { bad = r.getResponseCode(); } });
+  if (!bad) return out;
+  console.error('io read ' + bad);
+  names.forEach(function (n) { cache.remove('fid:' + n); });
+  if (bad === 403 || bad === 401) cache.put('io_noapi', '1', 21600); // Drive API not allowed here: use the plain read for 6 hours
+  return slow();
+}
+function ioForgetIds(names) { var c = CacheService.getScriptCache(); names.forEach(function (n) { c.remove('fid:' + n); }); }
 function ioPackGet(have) {
   var f = ioFile('nnaio_pack.json'); if (!f) fail('no_pack');
   var ver = prop('iover') || '1';
@@ -384,6 +407,7 @@ function ioPut(name, text) {
     var d = IO_KB[name.slice(2)];
     if (text.length < 5000 || text.length > 1500000 || !d.head.test(text)) fail('invalid_request');
     var kf = ioFile(d.file); if (kf) kf.setContent(text); else folder().createFile(d.file, text, MimeType.PLAIN_TEXT);
+    ioForgetIds([d.file]);
     return {ok: true, name: name, chars: text.length};
   }
   var m = /^(pack|lib([1-9]))$/.exec(name); if (!m) fail('invalid_request');
@@ -392,15 +416,18 @@ function ioPut(name, text) {
   if (m[1] === 'pack' ? (!k || k.app !== 'nnaio' || !k.guides) : (!k || k.app !== 'nnaio-lib' || !k.chunks || k.part !== +m[2])) fail('invalid_request');
   var file = m[1] === 'pack' ? 'nnaio_pack.json' : 'nnaio_lib_' + m[2] + '.json', f = ioFile(file);
   if (f) f.setContent(text); else folder().createFile(file, text, MimeType.PLAIN_TEXT);
+  ioForgetIds([file, 'nnaio_lib_1.json', 'nnaio_lib_2.json', 'nnaio_lib_3.json', 'nnaio_lib_4.json', 'nnaio_lib_5.json', 'nnaio_lib_6.json', 'nnaio_lib_7.json', 'nnaio_lib_8.json', 'nnaio_lib_9.json']);
   if (m[1] === 'pack') setProp('iover', String(k.ver || Date.now()));
   else for (var n = k.of + 1; n <= 9; n++) { var old = ioFile('nnaio_lib_' + n + '.json'); if (old) old.setTrashed(true); } // drop parts from an older, longer upload
   return {ok: true, name: name, ver: k.ver};
 }
 function ioLibrary() {
-  var all = [], first = null;
+  var all = [], first = null, names = [];
+  for (var p = 1; p <= 9; p++) names.push('nnaio_lib_' + p + '.json');
+  var texts = ioReadMany(names); // all parts at once
   for (var n = 1; n <= 9; n++) {
-    var f = ioFile('nnaio_lib_' + n + '.json'); if (!f) break;
-    var k = JSON.parse(f.getBlob().getDataAsString());
+    if (!texts[n - 1]) break;
+    var k = JSON.parse(texts[n - 1]);
     if (n === 1) first = k;
     all = all.concat(k.chunks);
   }
@@ -542,7 +569,7 @@ function ioProdNamed(question, lib) {
 function ioAsk(q) {
   var question = String(q.question || '').trim();
   if (!question || question.length > 600) fail('invalid_request');
-  var history = ioHistory(q.history), att = ioAttachments(q), lib = ioLibrary();
+  var history = ioHistory(q.history), att = ioAttachments(q);
   // search with the new question first, then the earlier questions (and the start of an attached PDF), so short follow-ups still find the right documents
   var searchText = [question].concat(history.slice().reverse().map(function (t) { return t.q; })).concat(att.doc ? [att.doc.slice(0, 600)] : []).join(' ');
   var cat = /^(epartner|uw|cs|product)$/.test(String(q.cat || '')) ? String(q.cat) : ''; // the category the agent asked from
@@ -550,6 +577,7 @@ function ioAsk(q) {
   if (stage === 'unclear') return {stage: 'unclear', sources: [], clarify: {question: 'Is this policy already in force?', why: 'The rules differ: a policy in force follows the Customer Service Manual, a case before in force follows the Field Underwriting Guide.',
     options: [{label: 'Already in force', stage: 'cs'}, {label: 'Not in force yet / client still buying', stage: 'nb'}]}}; // no AI call, no daily-limit use
   var kb = ioKbFor(cat, stage); if (kb) return ioAskKb(kb, question, history, att, stage, cat); // Underwriting / Customer service: Claude reads that whole knowledge base
+  var lib = ioLibrary(); // only the library path needs it (about 13 MB)
   var found = ioSearch(searchText, lib, IO_SOURCES, question), uw = false;
   if (cat === 'epartner' && lib.ep && lib.ep.length) { // ePartner how-to: the step-by-step guides and ePartner pages first
     var epFound = ioSearch(searchText, {chunks: lib.ep, syn: lib.syn}, 5, question), eseen = {}, esize = 0;
@@ -678,8 +706,8 @@ var IO_KB_SCHEMA = {type: 'object', additionalProperties: false,
   }};
 function ioKbFor(cat, stage) {
   var d = IO_KB[cat]; if (!d || stage !== d.stage || !(prop('ANTHROPIC_API_KEY') || prop('OPENAI_API_KEY'))) return null;
-  var f = ioFile(d.file); if (!f) return null;
-  return {def: d, text: f.getBlob().getDataAsString()};
+  var text = ioReadMany([d.file])[0]; if (!text) return null;
+  return {def: d, text: text};
 }
 function ioKbRules(def) {
   return [
